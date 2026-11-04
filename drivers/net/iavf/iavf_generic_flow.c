@@ -2170,17 +2170,12 @@ iavf_parse_engine_validate(struct iavf_adapter *ad,
 		if (parser_node->parser->parse_pattern_action(ad,
 				parser_node->parser->array,
 				parser_node->parser->array_len,
-				pattern, actions, attr->priority, &meta, error) < 0)
+				pattern, actions, attr->priority,
+				engine->validation ? &meta : NULL, error) < 0)
 			continue;
 
-		if (engine->validation == NULL) {
-			rte_flow_error_set(error, EINVAL,
-				RTE_FLOW_ERROR_TYPE_HANDLE,
-				NULL, "Validation not support");
-			continue;
-		}
-
-		if (engine->validation(ad, flow, meta, error)) {
+		if (engine->validation != NULL &&
+		    engine->validation(ad, flow, meta, error)) {
 			rte_flow_error_set(error, EINVAL,
 				RTE_FLOW_ERROR_TYPE_HANDLE,
 				NULL, "Validation failed");
