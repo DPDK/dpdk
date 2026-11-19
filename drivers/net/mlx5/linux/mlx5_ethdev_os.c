@@ -747,7 +747,7 @@ mlx5_dev_interrupt_nl_cb(struct nlmsghdr *hdr, void *cb_arg)
 {
 	struct mlx5_dev_ctx_shared *sh = cb_arg;
 	uint32_t i;
-	uint32_t if_index;
+	uint32_t if_index = 0;
 
 	if (mlx5_nl_parse_link_status_update(hdr, &if_index) < 0)
 		return;
@@ -763,7 +763,7 @@ mlx5_dev_interrupt_nl_cb(struct nlmsghdr *hdr, void *cb_arg)
 		/* Probing may initiate an LSC before configuration is done. */
 		if (dev->data->dev_configured &&
 		    !dev->data->dev_conf.intr_conf.lsc)
-			break;
+			continue;
 		priv = dev->data->dev_private;
 		if (mlx5_dev_nl_ifindex_verify(if_index, priv)) {
 			/* Block logical LSC events. */
