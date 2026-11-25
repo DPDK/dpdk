@@ -59,6 +59,7 @@ New Features
 
   * Added vport statistics, including CIR drop, and VF link
     aggregation (LAG) support.
+  * Added FEC mode get and set support.
 
 * **Added NXP DPAA offline (O/H) port support.**
 
