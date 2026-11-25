@@ -55,6 +55,11 @@ New Features
      Also, make sure to start the actual text at the margin.
      =======================================================
 
+* **Updated Huawei hinic3 ethernet driver.**
+
+  * Added vport statistics, including CIR drop, and VF link
+    aggregation (LAG) support.
+
 * **Added NXP DPAA offline (O/H) port support.**
 
   Added a DPAA offline (O/H) port type that loops Rx/Tx frame queues through
