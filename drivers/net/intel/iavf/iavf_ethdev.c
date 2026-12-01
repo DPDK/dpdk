@@ -779,10 +779,29 @@ iavf_dev_configure(struct rte_eth_dev *dev)
 	return 0;
 }
 
+/*
+ * The PF reports the max frame size of the VF in max_mtu,
+ * reduced by the VLAN tag if a port VLAN is set.
+ * A value of 0 or out of range means the PF does not report a limit.
+ */
+static uint32_t
+iavf_get_max_frame_size(struct iavf_info *vf)
+{
+	uint32_t max_frame_size = vf->vf_res->max_mtu;
+
+	if (max_frame_size < RTE_ETHER_MIN_MTU + IAVF_ETH_OVERHEAD ||
+	    max_frame_size > IAVF_FRAME_SIZE_MAX)
+		return IAVF_FRAME_SIZE_MAX;
+
+	return max_frame_size;
+}
+
 static int
 iavf_init_rxq(struct rte_eth_dev *dev, struct ci_rx_queue *rxq)
 {
 	struct iavf_hw *hw = IAVF_DEV_PRIVATE_TO_HW(dev->data->dev_private);
+	struct iavf_info *vf = IAVF_DEV_PRIVATE_TO_VF(dev->data->dev_private);
+	uint32_t max_frame_size = iavf_get_max_frame_size(vf);
 	struct rte_eth_dev_data *dev_data = dev->data;
 	uint16_t buf_size, max_pkt_len;
 	uint32_t frame_size = dev->data->mtu + IAVF_ETH_OVERHEAD;
@@ -797,11 +816,10 @@ iavf_init_rxq(struct rte_eth_dev *dev, struct ci_rx_queue *rxq)
 
 	/* Check if maximum packet length is set correctly.  */
 	if (max_pkt_len <= RTE_ETHER_MIN_LEN ||
-	    max_pkt_len > IAVF_FRAME_SIZE_MAX) {
-		PMD_DRV_LOG(ERR, "maximum packet length must be "
-			    "larger than %u and smaller than %u",
-			    (uint32_t)IAVF_ETH_MAX_LEN,
-			    (uint32_t)IAVF_FRAME_SIZE_MAX);
+	    max_pkt_len > max_frame_size) {
+		PMD_DRV_LOG(ERR, "maximum packet length must be larger than %u and smaller than %u",
+			    (uint32_t)RTE_ETHER_MIN_LEN,
+			    max_frame_size);
 		return -EINVAL;
 	}
 
@@ -1193,7 +1211,7 @@ iavf_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->max_rx_queues = max_queue_pairs;
 	dev_info->max_tx_queues = max_queue_pairs;
 	dev_info->min_rx_bufsize = IAVF_BUF_SIZE_MIN;
-	dev_info->max_rx_pktlen = IAVF_FRAME_SIZE_MAX;
+	dev_info->max_rx_pktlen = iavf_get_max_frame_size(vf);
 	dev_info->max_mtu = dev_info->max_rx_pktlen - IAVF_ETH_OVERHEAD;
 	dev_info->min_mtu = RTE_ETHER_MIN_MTU;
 	dev_info->hash_key_size = vf->vf_res->rss_key_size;
