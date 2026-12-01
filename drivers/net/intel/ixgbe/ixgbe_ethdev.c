@@ -1114,8 +1114,10 @@ eth_ixgbe_dev_init(struct rte_eth_dev *eth_dev, void *init_params __rte_unused)
 	ixgbe_swfw_lock_reset(hw);
 
 	/* Initialize security_ctx only for primary process*/
-	if (ixgbe_ipsec_ctx_create(eth_dev))
-		return -ENOMEM;
+	if (ixgbe_ipsec_ctx_create(eth_dev)) {
+		ret = -ENOMEM;
+		goto err_exit;
+	}
 
 	/* Initialize DCB configuration*/
 	memset(dcb_config, 0, sizeof(struct ixgbe_dcb_config));
