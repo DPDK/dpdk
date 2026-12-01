@@ -2583,6 +2583,7 @@ ixgbe_dev_start(struct rte_eth_dev *dev)
 						   dev->data->nb_rx_queues)) {
 			PMD_INIT_LOG(ERR, "Failed to allocate %d rx_queues"
 				     " intr_vec", dev->data->nb_rx_queues);
+			rte_intr_efd_disable(intr_handle);
 			return -ENOMEM;
 		}
 	}
@@ -2803,6 +2804,8 @@ skip_link_setup:
 error:
 	PMD_INIT_LOG(ERR, "failure in ixgbe_dev_start(): %d", err);
 	ixgbe_dev_clear_queues(dev);
+	rte_intr_efd_disable(intr_handle);
+	rte_intr_vec_list_free(intr_handle);
 	return -EIO;
 }
 
@@ -5539,6 +5542,7 @@ ixgbevf_dev_start(struct rte_eth_dev *dev)
 			PMD_INIT_LOG(ERR, "Failed to allocate %d rx_queues"
 				     " intr_vec", dev->data->nb_rx_queues);
 			ixgbe_dev_clear_queues(dev);
+			rte_intr_efd_disable(intr_handle);
 			return -ENOMEM;
 		}
 	}
