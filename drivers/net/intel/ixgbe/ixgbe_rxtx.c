@@ -2483,10 +2483,32 @@ ixgbe_tx_free_swring(struct ci_tx_queue *txq)
 }
 
 static void __rte_cold
+ixgbe_tx_queue_release_mbufs(struct ci_tx_queue *txq)
+{
+	uint16_t i;
+
+	if (txq->use_vec_entry) {
+		ci_txq_release_all_mbufs(txq, false);
+		return;
+	}
+
+	if (txq->sw_ring == NULL)
+		return;
+
+	/* scalar paths only overwrite or NULL an entry after freeing it */
+	for (i = 0; i < txq->nb_tx_desc; i++) {
+		if (txq->sw_ring[i].mbuf != NULL) {
+			rte_pktmbuf_free_seg(txq->sw_ring[i].mbuf);
+			txq->sw_ring[i].mbuf = NULL;
+		}
+	}
+}
+
+static void __rte_cold
 ixgbe_tx_queue_release(struct ci_tx_queue *txq)
 {
 	if (txq != NULL && txq->ops != NULL) {
-		ci_txq_release_all_mbufs(txq, false);
+		ixgbe_tx_queue_release_mbufs(txq);
 		txq->ops->free_swring(txq);
 		rte_free(txq->rs_last_id);
 		rte_memzone_free(txq->mz);
@@ -3465,7 +3487,7 @@ ixgbe_dev_clear_queues(struct rte_eth_dev *dev)
 		struct ci_tx_queue *txq = dev->data->tx_queues[i];
 
 		if (txq != NULL) {
-			ci_txq_release_all_mbufs(txq, false);
+			ixgbe_tx_queue_release_mbufs(txq);
 			txq->ops->reset(txq);
 			dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
 		}
@@ -5754,7 +5776,7 @@ ixgbe_dev_tx_queue_stop(struct rte_eth_dev *dev, uint16_t tx_queue_id)
 	}
 
 	if (txq->ops != NULL) {
-		ci_txq_release_all_mbufs(txq, false);
+		ixgbe_tx_queue_release_mbufs(txq);
 		txq->ops->reset(txq);
 	}
 	dev->data->tx_queue_state[tx_queue_id] = RTE_ETH_QUEUE_STATE_STOPPED;
