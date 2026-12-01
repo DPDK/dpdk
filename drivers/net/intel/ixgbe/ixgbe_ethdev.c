@@ -1711,17 +1711,23 @@ eth_ixgbe_pci_probe(struct rte_pci_driver *pci_drv __rte_unused,
 static int eth_ixgbe_pci_remove(struct rte_pci_device *pci_dev)
 {
 	struct rte_eth_dev *ethdev;
+	uint16_t port_id;
+	int ret;
 
-	ethdev = rte_eth_dev_allocated(pci_dev->device.name);
-	if (!ethdev)
-		return 0;
+	/* representors point into PF private data, so release them first */
+	RTE_ETH_FOREACH_DEV_OF(port_id, &pci_dev->device) {
+		ethdev = &rte_eth_devices[port_id];
+		if (!rte_eth_dev_is_repr(ethdev))
+			continue;
+		ret = rte_eth_dev_destroy(ethdev, ixgbe_vf_representor_uninit);
+		if (ret != 0) {
+			PMD_DRV_LOG(ERR, "failed to release representor port %u: %d",
+				    port_id, ret);
+			return ret;
+		}
+	}
 
-	if (rte_eth_dev_is_repr(ethdev))
-		return rte_eth_dev_pci_generic_remove(pci_dev,
-					ixgbe_vf_representor_uninit);
-	else
-		return rte_eth_dev_pci_generic_remove(pci_dev,
-						eth_ixgbe_dev_uninit);
+	return rte_eth_dev_pci_generic_remove(pci_dev, eth_ixgbe_dev_uninit);
 }
 
 static struct rte_pci_driver rte_ixgbe_pmd = {

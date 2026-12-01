@@ -5,6 +5,7 @@
 #include <rte_ethdev.h>
 #include <rte_pci.h>
 #include <rte_malloc.h>
+#include <rte_eal.h>
 
 #include "ethdev_driver.h"
 #include "base/ixgbe_type.h"
@@ -173,6 +174,7 @@ static const struct eth_dev_ops ixgbe_vf_representor_dev_ops = {
 	.dev_start		= ixgbe_vf_representor_dev_start,
 	.dev_configure		= ixgbe_vf_representor_dev_configure,
 	.dev_stop		= ixgbe_vf_representor_dev_stop,
+	.dev_close		= ixgbe_vf_representor_uninit,
 
 	.rx_queue_setup		= ixgbe_vf_representor_rx_queue_setup,
 	.tx_queue_setup		= ixgbe_vf_representor_tx_queue_setup,
@@ -267,7 +269,8 @@ int
 ixgbe_vf_representor_uninit(struct rte_eth_dev *ethdev)
 {
 	/* mac_addrs must not be freed because part of ixgbe_vf_info */
-	ethdev->data->mac_addrs = NULL;
+	if (rte_eal_process_type() == RTE_PROC_PRIMARY)
+		ethdev->data->mac_addrs = NULL;
 
 	return 0;
 }
