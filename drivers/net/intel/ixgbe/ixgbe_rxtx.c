@@ -2855,7 +2855,7 @@ ixgbe_dev_tx_queue_setup(struct rte_eth_dev *dev,
 			sizeof(union ixgbe_adv_tx_desc) * IXGBE_MAX_RING_DESC,
 			IXGBE_ALIGN, socket_id);
 	if (tz == NULL) {
-		ixgbe_tx_queue_release(txq);
+		rte_free(txq);
 		return -ENOMEM;
 	}
 
