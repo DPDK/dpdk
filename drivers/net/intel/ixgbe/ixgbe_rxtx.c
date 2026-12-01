@@ -4653,6 +4653,10 @@ ixgbe_alloc_rx_queue_mbufs(struct ci_rx_queue *rxq)
 		if (mbuf == NULL) {
 			PMD_INIT_LOG(ERR, "RX mbuf alloc failed queue_id=%u",
 				     (unsigned) rxq->queue_id);
+			while (i-- > 0) {
+				rte_mbuf_raw_free(rxe[i].mbuf);
+				rxe[i].mbuf = NULL;
+			}
 			return -ENOMEM;
 		}
 
