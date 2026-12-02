@@ -151,7 +151,8 @@ static int nbl_res_setup_ops(struct nbl_resource_ops_tbl **res_ops_tbl,
 	return ret;
 
 set_ops_failed:
-	rte_free(*res_ops_tbl);
+	free(*res_ops_tbl);
+	*res_ops_tbl = NULL;
 	return ret;
 }
 
