@@ -9,7 +9,8 @@ endif
 
 cflags += no_wvla_cflag
 
-IMB_required_ver = '1.4.0'
+IMB_min_required_version = '1.4.0'
+IMB_unsupported_ver = '3.0.0'
 IMB_header = '#include<intel-ipsec-mb.h>'
 if arch_subdir == 'arm'
     IMB_header = '#include<ipsec-mb.h>'
@@ -30,9 +31,13 @@ else
     imb_ver = cc.get_define('IMB_VERSION_STR',
         prefix : IMB_header).split('"')[1]
 
-    if (imb_ver == '') or (imb_ver.version_compare('<' + IMB_required_ver))
+    if (imb_ver == '') or (imb_ver.version_compare('<' + IMB_min_required_version))
         reason = 'IPSec_MB version >= @0@ is required, found version @1@'.format(
-            IMB_required_ver, imb_ver)
+            IMB_min_required_version, imb_ver)
+        build = false
+    elif imb_ver.version_compare('>=' + IMB_unsupported_ver)
+        reason = 'IPSec_MB version < @0@ is required, found version @1@'.format(
+            IMB_unsupported_ver, imb_ver)
         build = false
     endif
 endif
