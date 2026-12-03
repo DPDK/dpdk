@@ -19,6 +19,10 @@ Supported NICs
 - ZXDH E312 100 Gigabit Ethernet Controller
 - ZXDH E312S 100 Gigabit Ethernet Controller
 - ZXDH E316 200 Gigabit Ethernet Controller
+- ZXDH E310S 25 Gigabit Ethernet Controller
+- ZXDH E312SD 25 Gigabit Ethernet Controller
+- ZXDH E316L 200 Gigabit Ethernet Controller
+- ZXDH E318 400 Gigabit Ethernet Controller
 
 
 Features
