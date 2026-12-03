@@ -90,6 +90,11 @@ New Features
   Added a library for decoding module EEPROM data with
   ``rte_transceiver_decode()``. The SFF decoders moved from ethdev.
 
+* **Updated ZTE zxdh ethernet driver.**
+
+  * Added PCI device IDs for the E310S, E312SD, E316L and E318
+    Ethernet controllers, covering PF and VF functions.
+
 
 Removed Items
 -------------
