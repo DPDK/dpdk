@@ -444,7 +444,7 @@ tap_mac_filter_match(struct rx_queue *rxq, struct rte_mbuf *mbuf)
 	if (pmd->type != ETH_TUNTAP_TYPE_TAP)
 		return true;
 
-	data = pmd->dev->data;
+	data = rte_eth_devices[rxq->in_port].data;
 	if (data->promiscuous)
 		return true;
 
