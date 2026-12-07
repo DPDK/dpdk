@@ -320,7 +320,7 @@ iavf_handle_link_change_event(struct rte_eth_dev *dev,
 	 * auto-reset recovery, so it must remain armed in those cases.
 	 */
 	if (vf->link_up && !rte_atomic_load_explicit(&vf->vf_reset, rte_memory_order_acquire) &&
-	    !vf->in_reset_recovery)
+	    !rte_atomic_load_explicit(&vf->in_reset_recovery, rte_memory_order_relaxed))
 		iavf_dev_watchdog_disable(adapter);
 	else
 		iavf_dev_watchdog_enable(adapter);
