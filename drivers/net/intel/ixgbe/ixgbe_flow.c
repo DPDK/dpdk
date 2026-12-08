@@ -3061,6 +3061,7 @@ ixgbe_flow_create(struct rte_eth_dev *dev,
 	struct ixgbe_flow_lists *flow_lists =
 		IXGBE_DEV_PRIVATE_TO_FLOW_LISTS(dev->data->dev_private);
 	uint8_t first_mask = FALSE;
+	uint8_t fdir_was_none;
 
 	flow = rte_zmalloc("ixgbe_rte_flow", sizeof(struct rte_flow), 0);
 	if (!flow) {
@@ -3168,6 +3169,7 @@ ixgbe_flow_create(struct rte_eth_dev *dev,
 		return flow;
 	}
 
+	fdir_was_none = IXGBE_DEV_FDIR_CONF(dev)->mode == RTE_FDIR_MODE_NONE;
 	memset(&fdir_rule, 0, sizeof(struct ixgbe_fdir_rule));
 	ret = ixgbe_parse_fdir_filter(dev, attr, pattern,
 				actions, &fdir_rule, error);
@@ -3182,11 +3184,11 @@ ixgbe_flow_create(struct rte_eth_dev *dev,
 					ret = ixgbe_fdir_set_flexbytes_offset(dev,
 						fdir_rule.flex_bytes_offset);
 					if (ret)
-						goto out;
+						goto fdir_err;
 				}
 				ret = ixgbe_fdir_set_input_mask(dev);
 				if (ret)
-					goto out;
+					goto fdir_err;
 
 				fdir_info->mask_added = TRUE;
 				first_mask = TRUE;
@@ -3214,7 +3216,7 @@ ixgbe_flow_create(struct rte_eth_dev *dev,
 			if (!fdir_rule_ptr) {
 				PMD_DRV_LOG(ERR, "failed to allocate memory");
 				ret = -ENOMEM;
-				goto out;
+				goto fdir_err;
 			}
 			rte_memcpy(&fdir_rule_ptr->filter_info,
 				&fdir_rule,
@@ -3223,13 +3225,7 @@ ixgbe_flow_create(struct rte_eth_dev *dev,
 				FALSE, FALSE);
 			if (ret) {
 				rte_free(fdir_rule_ptr);
-				/**
-				 * clean the mask_added flag if fail to
-				 * program
-				 **/
-				if (first_mask)
-					fdir_info->mask_added = FALSE;
-				goto out;
+				goto fdir_err;
 			}
 			TAILQ_INSERT_TAIL(&flow_lists->fdir_list,
 				&fdir_rule_ptr->base, entries);
@@ -3239,6 +3235,25 @@ ixgbe_flow_create(struct rte_eth_dev *dev,
 			return flow;
 		}
 
+		goto fdir_err;
+
+fdir_err:
+		/*
+		 * parse_fdir_filter() enables FDIR before the rule is
+		 * installed. A failure leaves the packet buffer reduced
+		 * and the next create reduces it again. Turn it off when
+		 * this call was the one that enabled it.
+		 */
+		if (fdir_was_none) {
+			struct ixgbe_hw *hw;
+
+			hw = IXGBE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
+			ixgbe_fdir_disable(hw);
+			IXGBE_DEV_FDIR_CONF(dev)->mode = RTE_FDIR_MODE_NONE;
+			fdir_info->mask_added = FALSE;
+		} else if (first_mask) {
+			fdir_info->mask_added = FALSE;
+		}
 		goto out;
 	}
 
@@ -3381,8 +3396,6 @@ ixgbe_flow_destroy(struct rte_eth_dev *dev,
 	struct ixgbe_eth_l2_tunnel_conf_ele *l2_tn_filter_ptr;
 	struct ixgbe_fdir_rule_ele *fdir_rule_ptr;
 	struct ixgbe_filter_ele_base *flow_mem_base;
-	struct ixgbe_hw_fdir_info *fdir_info =
-		IXGBE_DEV_PRIVATE_TO_FDIR_INFO(dev->data->dev_private);
 	struct ixgbe_flow_lists *flow_lists =
 		IXGBE_DEV_PRIVATE_TO_FLOW_LISTS(dev->data->dev_private);
 	struct ixgbe_rss_conf_ele *rss_filter_ptr;
@@ -3450,21 +3463,26 @@ ixgbe_flow_destroy(struct rte_eth_dev *dev,
 		break;
 	case RTE_ETH_FILTER_FDIR:
 		fdir_rule_ptr = (struct ixgbe_fdir_rule_ele *)pmd_flow->rule;
-		rte_memcpy(&fdir_rule,
-			&fdir_rule_ptr->filter_info,
-			sizeof(struct ixgbe_fdir_rule));
-		ret = ixgbe_fdir_filter_program(dev, &fdir_rule, TRUE, FALSE);
+		/*
+		 * The last rule has to reinitialize the table and restore
+		 * the packet buffer. Deleting it on its own leaves FDIR
+		 * enabled and RXPBSIZE already reduced.
+		 */
+		if (TAILQ_FIRST(&flow_lists->fdir_list) ==
+				&fdir_rule_ptr->base &&
+				TAILQ_NEXT(&fdir_rule_ptr->base, entries) == NULL) {
+			ret = ixgbe_clear_all_fdir_filter(dev);
+		} else {
+			rte_memcpy(&fdir_rule,
+				&fdir_rule_ptr->filter_info,
+				sizeof(struct ixgbe_fdir_rule));
+			ret = ixgbe_fdir_filter_program(dev, &fdir_rule,
+				TRUE, FALSE);
+		}
 		if (!ret) {
-			struct rte_eth_fdir_conf *fdir_conf = IXGBE_DEV_FDIR_CONF(dev);
 			TAILQ_REMOVE(&flow_lists->fdir_list,
 				&fdir_rule_ptr->base, entries);
 			rte_free(fdir_rule_ptr);
-			if (TAILQ_EMPTY(&flow_lists->fdir_list)) {
-				fdir_info->mask_added = false;
-				fdir_info->mask = (struct ixgbe_hw_fdir_mask){0};
-				fdir_info->flex_bytes_offset = 0;
-				fdir_conf->mode = RTE_FDIR_MODE_NONE;
-			}
 		}
 		break;
 	case RTE_ETH_FILTER_L2_TUNNEL:

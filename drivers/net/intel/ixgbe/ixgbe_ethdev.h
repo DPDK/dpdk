@@ -739,6 +739,7 @@ void ixgbe_filterlist_flush(struct rte_eth_dev *dev);
  * Flow director function prototypes
  */
 int ixgbe_fdir_configure(struct rte_eth_dev *dev);
+void ixgbe_fdir_disable(struct ixgbe_hw *hw);
 int ixgbe_fdir_set_input_mask(struct rte_eth_dev *dev);
 int ixgbe_fdir_set_flexbytes_offset(struct rte_eth_dev *dev,
 				    uint16_t offset);

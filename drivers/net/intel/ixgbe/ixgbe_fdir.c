@@ -559,6 +559,19 @@ ixgbe_set_fdir_flex_conf(struct rte_eth_dev *dev,
 	return 0;
 }
 
+void
+ixgbe_fdir_disable(struct ixgbe_hw *hw)
+{
+	int i;
+
+	IXGBE_WRITE_REG(hw, IXGBE_FDIRCTRL, 0);
+	IXGBE_WRITE_REG(hw, IXGBE_RXPBSIZE(0),
+			hw->mac.rx_pb_size << IXGBE_RXPBSIZE_SHIFT);
+	for (i = 1; i < 8; i++)
+		IXGBE_WRITE_REG(hw, IXGBE_RXPBSIZE(i), 0);
+	IXGBE_WRITE_FLUSH(hw);
+}
+
 int
 ixgbe_fdir_configure(struct rte_eth_dev *dev)
 {
@@ -593,12 +606,12 @@ ixgbe_fdir_configure(struct rte_eth_dev *dev)
 
 	/*
 	 * Before enabling Flow Director, the Rx Packet Buffer size
-	 * must be reduced.  The new value is the current size minus
+	 * must be reduced.  The new value is the default size minus
 	 * flow director memory usage size.
 	 */
 	pbsize = (1 << (PBALLOC_SIZE_SHIFT + (fdirctrl & FDIRCTRL_PBALLOC_MASK)));
 	IXGBE_WRITE_REG(hw, IXGBE_RXPBSIZE(0),
-	    (IXGBE_READ_REG(hw, IXGBE_RXPBSIZE(0)) - pbsize));
+	    (hw->mac.rx_pb_size << IXGBE_RXPBSIZE_SHIFT) - pbsize);
 
 	/*
 	 * The defaults in the HW for RX PB 1-7 are not zero and so should be
@@ -612,21 +625,25 @@ ixgbe_fdir_configure(struct rte_eth_dev *dev)
 	err = ixgbe_fdir_set_input_mask(dev);
 	if (err < 0) {
 		PMD_INIT_LOG(ERR, " Error on setting FD mask");
-		return err;
+		goto error;
 	}
 	err = ixgbe_set_fdir_flex_conf(dev, &IXGBE_DEV_FDIR_CONF(dev)->flex_conf,
 				       &fdirctrl);
 	if (err < 0) {
 		PMD_INIT_LOG(ERR, " Error on setting FD flexible arguments.");
-		return err;
+		goto error;
 	}
 
 	err = fdir_enable_82599(hw, fdirctrl);
 	if (err < 0) {
 		PMD_INIT_LOG(ERR, " Error on enabling FD.");
-		return err;
+		goto error;
 	}
 	return 0;
+
+error:
+	ixgbe_fdir_disable(hw);
+	return err;
 }
 
 /*
@@ -1361,15 +1378,18 @@ ixgbe_clear_all_fdir_filter(struct rte_eth_dev *dev)
 	struct rte_eth_fdir_conf *fdir_conf = IXGBE_DEV_FDIR_CONF(dev);
 	struct ixgbe_hw_fdir_info *fdir_info =
 		IXGBE_DEV_PRIVATE_TO_FDIR_INFO(dev->data->dev_private);
+	struct ixgbe_hw *hw = IXGBE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ixgbe_fdir_filter *fdir_filter;
-	struct ixgbe_fdir_filter *filter_flag;
-	int ret = 0;
+	bool fdir_on;
+	bool had_filters;
+
+	fdir_on = fdir_conf->mode != RTE_FDIR_MODE_NONE;
+	had_filters = TAILQ_FIRST(&fdir_info->fdir_list) != NULL;
 
 	/* flush flow director */
 	rte_hash_reset(fdir_info->hash_handle);
 	memset(fdir_info->hash_map, 0,
 	       sizeof(struct ixgbe_fdir_filter *) * IXGBE_MAX_FDIR_FILTER_NUM);
-	filter_flag = TAILQ_FIRST(&fdir_info->fdir_list);
 	while ((fdir_filter = TAILQ_FIRST(&fdir_info->fdir_list))) {
 		TAILQ_REMOVE(&fdir_info->fdir_list,
 			     fdir_filter,
@@ -1383,8 +1403,14 @@ ixgbe_clear_all_fdir_filter(struct rte_eth_dev *dev)
 	fdir_info->mask_added = FALSE;
 	fdir_conf->mode = RTE_FDIR_MODE_NONE;
 
-	if (filter_flag != NULL)
-		ret = ixgbe_fdir_flush(dev);
+	/*
+	 * Reinit while FDIRCTRL still holds the enabled value. Disabling
+	 * first would make the reinit write that register back as zero.
+	 */
+	if (had_filters && ixgbe_fdir_flush(dev) < 0)
+		PMD_DRV_LOG(WARNING, "Failed to re-initialize FD table");
+	if (fdir_on)
+		ixgbe_fdir_disable(hw);
 
-	return ret;
+	return 0;
 }
