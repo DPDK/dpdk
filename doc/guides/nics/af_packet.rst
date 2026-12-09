@@ -27,10 +27,13 @@ Some of these, in turn, will be used to configure the PACKET_MMAP settings.
     Possible choices: hash, lb, cpu, rollover, rnd, qm (optional, default hash);
 *   ``ignore_outgoing`` - ``rte_eth_rx_burst()`` returns only incoming packets
     (optional, disabled by default);
-*   ``blocksz`` - PACKET_MMAP block size (optional, default 4096);
+*   ``blocksz`` - PACKET_MMAP block size (optional, default page size; Note:
+    multiple of page size, less than 2GB);
 *   ``framesz`` - PACKET_MMAP frame size (optional, default 2048B; Note: multiple
-    of 16B);
-*   ``framecnt`` - PACKET_MMAP frame count (optional, default 512).
+    of 16B, at least 144B);
+*   ``framecnt`` - PACKET_MMAP frame count (optional, default 512; Note: multiple
+    of ``blocksz`` / ``framesz``, and each ring, ``blocksz`` times the number of
+    blocks, must be less than 2GB).
 
 For details regarding ``fanout_mode`` argument, you can consult the
 `PACKET_FANOUT documentation <https://www.man7.org/linux/man-pages/man7/packet.7.html>`_.
@@ -55,13 +58,11 @@ own pre-requisites, it should be noted that the inner workings of PACKET_MMAP
 should be carefully considered before modifying some of these options (namely,
 ``blocksz``, ``framesz`` and ``framecnt`` above).
 
-As an example, if one changes ``framesz`` to be 1024B, it is expected that
-``blocksz`` is set to at least 1024B as well (although 2048B in this case would
-allow two "frames" per "block").
+As an example, ``blocksz`` must be a multiple of the page size, so with 4KB
+pages a ``blocksz`` of 4096B holds two "frames" of 2048B in each "block".
 
-This restriction happens because PACKET_MMAP expects each single "frame" to fit
-inside of a "block". And although multiple "frames" can fit inside of a single
-"block", a "frame" may not span across two "blocks".
+A "frame" must fit inside a "block". Several "frames" can share a "block", but
+a "frame" may not span two "blocks".
 
 For the full details behind PACKET_MMAP's structures and settings, consider
 reading the `PACKET_MMAP documentation in the Kernel
@@ -79,8 +80,8 @@ Set up an af_packet interface
 -----------------------------
 
 The following example will set up an af_packet interface in DPDK with the
-default options described above (blocksz=4096B, framesz=2048B and
-framecnt=512):
+default options described above, on a system with 4KB pages (blocksz=4096B,
+framesz=2048B and framecnt=512):
 
 .. code-block:: console
 
