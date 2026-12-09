@@ -55,6 +55,10 @@
 #define DFLT_FRAME_SIZE		(1 << 11)
 #define DFLT_FRAME_COUNT	(1 << 9)
 
+/* RX data starts at tp_mac, past the header aligned as in the kernel's tpacket_rcv() */
+#define ETH_AF_PACKET_RX_FRAME_OVERHEAD \
+	(TPACKET_ALIGN(TPACKET2_HDRLEN + 16) - RTE_ETHER_HDR_LEN)
+
 static uint64_t timestamp_dynflag;
 static int timestamp_dynfield_offset = -1;
 
@@ -76,7 +80,8 @@ struct __rte_cache_aligned pkt_rx_queue {
 	volatile unsigned long rx_pkts;
 	volatile unsigned long rx_bytes;
 	volatile unsigned long rx_nombuf;
-	volatile unsigned long rx_dropped_pkts;
+	volatile unsigned long rx_dropped_pkts;	/* kernel drops, updated by stats_get */
+	volatile unsigned long rx_dropped_dp;	/* drops on the datapath */
 };
 
 struct __rte_cache_aligned pkt_tx_queue {
@@ -229,6 +234,12 @@ eth_af_packet_rx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 				goto release_frame;
 		}
 
+		/* the kernel cut a frame too large for the slot (GRO, larger peer MTU) */
+		if (unlikely(ppd->tp_snaplen < ppd->tp_len)) {
+			pkt_q->rx_dropped_dp++;
+			goto release_frame;
+		}
+
 		/* allocate the next mbuf */
 		mbuf = rte_pktmbuf_alloc(pkt_q->mb_pool);
 		if (unlikely(mbuf == NULL)) {
@@ -254,7 +265,7 @@ eth_af_packet_rx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 		} else {
 			/* oversized and no scatter - drop */
 			rte_pktmbuf_free(mbuf);
-			pkt_q->rx_dropped_pkts++;
+			pkt_q->rx_dropped_dp++;
 			goto release_frame;
 		}
 
@@ -506,7 +517,7 @@ eth_dev_info(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->if_index = internals->if_index;
 	dev_info->max_mac_addrs = 1;
 	dev_info->max_rx_pktlen = internals->req.tp_frame_size -
-		TPACKET2_HDRLEN + sizeof(struct sockaddr_ll);
+		ETH_AF_PACKET_RX_FRAME_OVERHEAD;
 	dev_info->max_mtu = dev_info->max_rx_pktlen -
 		RTE_ETHER_HDR_LEN - RTE_ETHER_CRC_LEN;
 	dev_info->max_rx_queues = (uint16_t)internals->nb_queues;
@@ -546,7 +557,7 @@ static int
 eth_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats, struct eth_queue_stats *qstats)
 {
 	unsigned int i;
-	unsigned long rx_total = 0, rx_dropped_total = 0, rx_nombuf_total = 0;
+	unsigned long rx_total = 0, rx_dropped_total = 0, rx_err_total = 0, rx_nombuf_total = 0;
 	unsigned long tx_total = 0, tx_err_total = 0;
 	unsigned long rx_bytes_total = 0, tx_bytes_total = 0;
 	const struct pmd_internals *internal = dev->data->dev_private;
@@ -559,6 +570,7 @@ eth_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats, struct eth_q
 		rx_total += internal->rx_queue[i].rx_pkts;
 		rx_bytes_total += internal->rx_queue[i].rx_bytes;
 		rx_dropped_total += internal->rx_queue[i].rx_dropped_pkts;
+		rx_err_total += internal->rx_queue[i].rx_dropped_dp;
 		rx_nombuf_total += internal->rx_queue[i].rx_nombuf;
 
 		tx_total += internal->tx_queue[i].tx_pkts;
@@ -580,6 +592,7 @@ eth_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats, struct eth_q
 	stats->ipackets = rx_total;
 	stats->ibytes = rx_bytes_total;
 	stats->imissed = rx_dropped_total;
+	stats->ierrors = rx_err_total;
 	stats->rx_nombuf = rx_nombuf_total;
 	stats->opackets = tx_total;
 	stats->oerrors = tx_err_total;
@@ -601,6 +614,7 @@ eth_stats_reset(struct rte_eth_dev *dev)
 		internal->rx_queue[i].rx_bytes = 0;
 		internal->rx_queue[i].rx_nombuf = 0;
 		internal->rx_queue[i].rx_dropped_pkts = 0;
+		internal->rx_queue[i].rx_dropped_dp = 0;
 
 		internal->tx_queue[i].tx_pkts = 0;
 		internal->tx_queue[i].err_pkts = 0;
@@ -692,8 +706,7 @@ eth_rx_queue_setup(struct rte_eth_dev *dev,
 
 	buf_size = rte_pktmbuf_data_room_size(pkt_q->mb_pool) -
 		RTE_PKTMBUF_HEADROOM;
-	data_size = internals->req.tp_frame_size;
-	data_size -= TPACKET2_HDRLEN - sizeof(struct sockaddr_ll);
+	data_size = internals->req.tp_frame_size - ETH_AF_PACKET_RX_FRAME_OVERHEAD;
 
 	scatter_enabled = !!(dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER);
 
@@ -735,7 +748,7 @@ eth_dev_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 	int ret;
 	int s;
 	unsigned int data_size = internals->req.tp_frame_size -
-				 TPACKET2_HDRLEN + sizeof(struct sockaddr_ll);
+				 ETH_AF_PACKET_RX_FRAME_OVERHEAD;
 
 	/* ethdev layer validates mtu <= max_mtu before calling this */
 	RTE_ASSERT(mtu <= data_size);
@@ -1374,6 +1387,13 @@ rte_eth_from_packet(struct rte_vdev_device *dev,
 		PMD_LOG(ERR,
 			"%s: AF_PACKET MMAP frame size exceeds block size!",
 			name);
+		return -1;
+	}
+
+	/* A frame must hold a minimum Ethernet frame after the Rx offset */
+	if (framesize < ETH_AF_PACKET_RX_FRAME_OVERHEAD + RTE_ETHER_MIN_LEN) {
+		PMD_LOG(ERR, "%s: framesz %u below minimum %zu", name, framesize,
+			ETH_AF_PACKET_RX_FRAME_OVERHEAD + RTE_ETHER_MIN_LEN);
 		return -1;
 	}
 
