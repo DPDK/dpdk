@@ -324,12 +324,7 @@ memif_bad_desc_disconnect(void *arg)
 	strlcpy(pmd->local_disc_string, "bad descriptor",
 		sizeof(pmd->local_disc_string));
 
-	rte_spinlock_lock(&pmd->cc_lock);
-	if (pmd->cc != NULL)
-		memif_msg_enq_disconnect(pmd->cc, pmd->local_disc_string, 0);
-	rte_spinlock_unlock(&pmd->cc_lock);
-
-	memif_disconnect(dev);
+	memif_disconnect(dev, "bad descriptor");
 }
 
 /*
@@ -1649,8 +1644,10 @@ memif_connect(struct rte_eth_dev *dev)
 				ring->flags = MEMIF_RING_FLAG_MASK_INT;
 		}
 
+		rte_spinlock_lock(&pmd->cc_lock);
 		pmd->flags &= ~ETH_MEMIF_FLAG_CONNECTING;
 		pmd->flags |= ETH_MEMIF_FLAG_CONNECTED;
+		rte_spinlock_unlock(&pmd->cc_lock);
 		dev->data->dev_link.link_status = RTE_ETH_LINK_UP;
 	}
 	MIF_LOG(INFO, "Connected.");
@@ -1663,6 +1660,10 @@ memif_dev_start(struct rte_eth_dev *dev)
 	struct pmd_internals *pmd = dev->data->dev_private;
 	int ret = 0;
 	uint16_t i;
+
+	/* Only the primary owns the connection to the peer. */
+	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
+		return -ENOTSUP;
 
 	switch (pmd->role) {
 	case MEMIF_ROLE_CLIENT:
@@ -1693,17 +1694,23 @@ memif_dev_stop(struct rte_eth_dev *dev)
 	struct pmd_internals *pmd = dev->data->dev_private;
 	uint16_t i;
 
+	/* Only the primary owns the connection to the peer. */
+	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
+		return -ENOTSUP;
+
 	/* Drop any deferred bad descriptor disconnect, this supersedes it. */
 	rte_eal_alarm_cancel(memif_bad_desc_disconnect, dev);
 	rte_atomic_store_explicit(&pmd->bad_desc, false, rte_memory_order_relaxed);
 
 	/* Refuse peers while stopped: a server must not accept a connection
 	 * after dev_stop, which would leave a live control channel on a
-	 * stopped port.
+	 * stopped port. pmd->flags is shared with the interrupt thread.
 	 */
+	rte_spinlock_lock(&pmd->cc_lock);
 	pmd->flags |= ETH_MEMIF_FLAG_DISABLED;
+	rte_spinlock_unlock(&pmd->cc_lock);
 
-	memif_disconnect(dev);
+	memif_disconnect(dev, NULL);
 
 	for (i = 0; i < dev->data->nb_rx_queues; i++)
 		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
@@ -1716,15 +1723,13 @@ memif_dev_stop(struct rte_eth_dev *dev)
 static int
 memif_dev_close(struct rte_eth_dev *dev)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
 	int i;
 
 	if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
-		memif_msg_enq_disconnect(pmd->cc, "Device closed", 0);
-		/* Flush the disconnect and tear down the control channel;
-		 * memif_disconnect() is idempotent if dev_stop already ran.
-		 */
-		memif_disconnect(dev);
+		/* Do not rely on dev_stop having cancelled it. */
+		rte_eal_alarm_cancel(memif_bad_desc_disconnect, dev);
+		/* Tell the peer and tear down the control channel. */
+		memif_disconnect(dev, "Device closed");
 
 		for (i = 0; i < dev->data->nb_rx_queues; i++)
 			memif_rx_queue_release(dev, i);

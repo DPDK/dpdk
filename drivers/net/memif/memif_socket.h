@@ -48,8 +48,10 @@ int memif_socket_init(struct rte_eth_dev *dev, const char *socket_filename);
  *
  * @param dev
  *   memif device
+ * @param reason
+ *   Reason sent to the peer in a disconnect message, or NULL.
  */
-void memif_disconnect(struct rte_eth_dev *dev);
+void memif_disconnect(struct rte_eth_dev *dev, const char *reason);
 
 /**
  * If device is properly configured, enable connection establishment.
