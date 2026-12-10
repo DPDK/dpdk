@@ -264,6 +264,12 @@ cons_parse_ntuple_filter(const struct rte_flow_attr *attr,
 
 		filter->proto = IPPROTO_ESP;
 		sec_act = (const struct rte_flow_action_security *)conf;
+		if (sec_act->security_session == NULL) {
+			rte_flow_error_set(error, EINVAL,
+				RTE_FLOW_ERROR_TYPE_ACTION_CONF,
+				sec_act, "NULL security session.");
+			return -rte_errno;
+		}
 		spec.is_ipv6 = item->type == RTE_FLOW_ITEM_TYPE_IPV6;
 		if (spec.is_ipv6) {
 			const struct rte_flow_item_ipv6 *ipv6 = item->spec;
