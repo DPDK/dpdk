@@ -5981,10 +5981,15 @@ ixgbe_rss_conf_init(struct ixgbe_rte_flow_rss_conf *out,
 		.types = in->types,
 		.key_len = in->key_len,
 		.queue_num = in->queue_num,
-		.key = memcpy(out->key, in->key, in->key_len),
-		.queue = memcpy(out->queue, in->queue,
-				sizeof(*in->queue) * in->queue_num),
+		.key = out->key,
+		.queue = out->queue,
 	};
+	/* key and queue may be NULL when their length is 0 */
+	if (in->key_len != 0)
+		memcpy(out->key, in->key, in->key_len);
+	if (in->queue_num != 0)
+		memcpy(out->queue, in->queue,
+		       sizeof(*in->queue) * in->queue_num);
 	return 0;
 }
 
