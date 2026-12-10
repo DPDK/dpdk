@@ -716,8 +716,6 @@ RTE_EXPORT_SYMBOL(rte_eth_dev_get_name_by_port)
 int
 rte_eth_dev_get_name_by_port(uint16_t port_id, char *name, size_t size)
 {
-	RTE_ETH_VALID_PORTID_OR_ERR_RET(port_id, -ENODEV);
-
 	if (name == NULL) {
 		RTE_ETHDEV_LOG_LINE(ERR, "Cannot get ethdev port %u name to NULL", port_id);
 		return -EINVAL;
@@ -730,6 +728,13 @@ rte_eth_dev_get_name_by_port(uint16_t port_id, char *name, size_t size)
 	}
 
 	rte_spinlock_lock(rte_mcfg_ethdev_get_lock());
+
+	if (!rte_eth_dev_is_valid_port(port_id)) {
+		rte_spinlock_unlock(rte_mcfg_ethdev_get_lock());
+		RTE_ETHDEV_LOG_LINE(ERR, "Invalid port_id=%u", port_id);
+		return -ENODEV;
+	}
+
 	/*
 	 * Use the shared data name rather than rte_eth_devices[].data->name
 	 * because vdev drivers may overwrite the per-process data pointer.
