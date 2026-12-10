@@ -159,13 +159,13 @@ memif_msg_enq_hello(struct memif_control_channel *cc)
 }
 
 static int
-memif_msg_receive_hello(struct rte_eth_dev *dev, memif_msg_t *msg)
+memif_msg_receive_hello(struct memif_control_channel *cc, memif_msg_t *msg)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
+	struct pmd_internals *pmd = cc->dev->data->dev_private;
 	memif_msg_hello_t *h = &msg->hello;
 
 	if (h->min_version > MEMIF_VERSION || h->max_version < MEMIF_VERSION) {
-		memif_msg_enq_disconnect(pmd->cc, "Incompatible memif version", 0);
+		memif_msg_enq_disconnect(cc, "Incompatible memif version", 0);
 		return -1;
 	}
 
@@ -216,12 +216,24 @@ memif_msg_receive_init(struct memif_control_channel *cc, memif_msg_t *msg)
 				return -1;
 			}
 
-			/* assign control channel to device */
+			/*
+			 * Publish under cc_lock and re-check DISABLED, so a
+			 * dev_stop that has already set DISABLED is not given
+			 * a new channel.
+			 */
+			rte_spinlock_lock(&pmd->cc_lock);
+			if (pmd->flags & ETH_MEMIF_FLAG_DISABLED) {
+				rte_spinlock_unlock(&pmd->cc_lock);
+				break;
+			}
 			cc->dev = dev;
 			pmd->cc = cc;
+			/* Cleared again by the handler if the checks below fail. */
+			pmd->flags |= ETH_MEMIF_FLAG_CONNECTING;
+			rte_spinlock_unlock(&pmd->cc_lock);
 
 			if (i->mode != MEMIF_INTERFACE_MODE_ETHERNET) {
-				memif_msg_enq_disconnect(pmd->cc,
+				memif_msg_enq_disconnect(cc,
 							 "Only ethernet mode supported",
 							 0);
 				return -1;
@@ -232,19 +244,18 @@ memif_msg_receive_init(struct memif_control_channel *cc, memif_msg_t *msg)
 
 			if (*pmd->secret != '\0') {
 				if (*i->secret == '\0') {
-					memif_msg_enq_disconnect(pmd->cc,
+					memif_msg_enq_disconnect(cc,
 								 "Secret required", 0);
 					return -1;
 				}
 				if (strncmp(pmd->secret, (char *)i->secret,
 						ETH_MEMIF_SECRET_SIZE) != 0) {
-					memif_msg_enq_disconnect(pmd->cc,
+					memif_msg_enq_disconnect(cc,
 								 "Incorrect secret", 0);
 					return -1;
 				}
 			}
 
-			pmd->flags |= ETH_MEMIF_FLAG_CONNECTING;
 			return 0;
 		}
 	}
@@ -256,10 +267,10 @@ memif_msg_receive_init(struct memif_control_channel *cc, memif_msg_t *msg)
 }
 
 static int
-memif_msg_receive_add_region(struct rte_eth_dev *dev, memif_msg_t *msg,
+memif_msg_receive_add_region(struct memif_control_channel *cc, memif_msg_t *msg,
 			     int fd)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
+	struct rte_eth_dev *dev = cc->dev;
 	struct pmd_process_private *proc_private = dev->process_private;
 	memif_msg_add_region_t *ar = &msg->add_region;
 	struct memif_region *r;
@@ -267,20 +278,20 @@ memif_msg_receive_add_region(struct rte_eth_dev *dev, memif_msg_t *msg,
 	int seals;
 
 	if (fd < 0) {
-		memif_msg_enq_disconnect(pmd->cc, "Missing region fd", 0);
+		memif_msg_enq_disconnect(cc, "Missing region fd", 0);
 		return -1;
 	}
 
 	if (ar->index >= ETH_MEMIF_MAX_REGION_NUM ||
 			ar->index != proc_private->regions_num ||
 			proc_private->regions[ar->index] != NULL) {
-		memif_msg_enq_disconnect(pmd->cc, "Invalid region index", 0);
+		memif_msg_enq_disconnect(cc, "Invalid region index", 0);
 		goto error;
 	}
 
 	/* The client is not trusted to describe the region it shares. */
 	if (ar->size == 0 || fstat(fd, &st) < 0 || (uint64_t)st.st_size < ar->size) {
-		memif_msg_enq_disconnect(pmd->cc, "Invalid region size", 0);
+		memif_msg_enq_disconnect(cc, "Invalid region size", 0);
 		goto error;
 	}
 
@@ -299,7 +310,7 @@ memif_msg_receive_add_region(struct rte_eth_dev *dev, memif_msg_t *msg,
 
 	r = rte_zmalloc("region", sizeof(struct memif_region), 0);
 	if (r == NULL) {
-		memif_msg_enq_disconnect(pmd->cc, "Failed to alloc memif region.", 0);
+		memif_msg_enq_disconnect(cc, "Failed to alloc memif region.", 0);
 		goto error;
 	}
 
@@ -317,8 +328,9 @@ error:
 }
 
 static int
-memif_msg_receive_add_ring(struct rte_eth_dev *dev, memif_msg_t *msg, int fd)
+memif_msg_receive_add_ring(struct memif_control_channel *cc, memif_msg_t *msg, int fd)
 {
+	struct rte_eth_dev *dev = cc->dev;
 	struct pmd_internals *pmd = dev->data->dev_private;
 	struct pmd_process_private *proc_private = dev->process_private;
 	memif_msg_add_ring_t *ar = &msg->add_ring;
@@ -327,7 +339,7 @@ memif_msg_receive_add_ring(struct rte_eth_dev *dev, memif_msg_t *msg, int fd)
 	uint64_t ring_size;
 
 	if (fd < 0) {
-		memif_msg_enq_disconnect(pmd->cc, "Missing interrupt fd", 0);
+		memif_msg_enq_disconnect(cc, "Missing interrupt fd", 0);
 		return -1;
 	}
 
@@ -335,31 +347,31 @@ memif_msg_receive_add_ring(struct rte_eth_dev *dev, memif_msg_t *msg, int fd)
 	if (ar->flags & MEMIF_MSG_ADD_RING_FLAG_C2S) {
 		if (ar->index >= pmd->cfg.num_c2s_rings ||
 				ar->index != pmd->run.num_c2s_rings) {
-			memif_msg_enq_disconnect(pmd->cc, "Invalid ring index", 0);
+			memif_msg_enq_disconnect(cc, "Invalid ring index", 0);
 			goto error;
 		}
 	} else {
 		if (ar->index >= pmd->cfg.num_s2c_rings ||
 				ar->index != pmd->run.num_s2c_rings) {
-			memif_msg_enq_disconnect(pmd->cc, "Invalid ring index", 0);
+			memif_msg_enq_disconnect(cc, "Invalid ring index", 0);
 			goto error;
 		}
 	}
 
 	if (ar->log2_ring_size > ETH_MEMIF_MAX_LOG2_RING_SIZE) {
-		memif_msg_enq_disconnect(pmd->cc, "Invalid ring size", 0);
+		memif_msg_enq_disconnect(cc, "Invalid ring size", 0);
 		goto error;
 	}
 
 	/* private headers are not supported */
 	if (ar->private_hdr_size != 0) {
-		memif_msg_enq_disconnect(pmd->cc, "Unsupported private header", 0);
+		memif_msg_enq_disconnect(cc, "Unsupported private header", 0);
 		goto error;
 	}
 
 	if (ar->region >= proc_private->regions_num ||
 			proc_private->regions[ar->region] == NULL) {
-		memif_msg_enq_disconnect(pmd->cc, "Invalid region index", 0);
+		memif_msg_enq_disconnect(cc, "Invalid region index", 0);
 		goto error;
 	}
 
@@ -373,7 +385,7 @@ memif_msg_receive_add_ring(struct rte_eth_dev *dev, memif_msg_t *msg, int fd)
 		sizeof(memif_desc_t) * ((uint64_t)1 << ar->log2_ring_size);
 	if ((ar->offset & (sizeof(uint64_t) - 1)) != 0 ||
 			ar->offset + ring_size > r->region_size) {
-		memif_msg_enq_disconnect(pmd->cc, "Invalid ring offset", 0);
+		memif_msg_enq_disconnect(cc, "Invalid ring offset", 0);
 		goto error;
 	}
 
@@ -448,15 +460,14 @@ memif_msg_receive_disconnect(struct rte_eth_dev *dev, memif_msg_t *msg)
 	MIF_LOG(INFO, "Disconnect received: %s", pmd->remote_disc_string);
 
 	memset(pmd->local_disc_string, 0, 96);
-	memif_disconnect(dev);
-	return 0;
+	/* Let memif_intr_handler() release the channel it runs on. */
+	return -1;
 }
 
 static int
-memif_msg_enq_ack(struct rte_eth_dev *dev)
+memif_msg_enq_ack(struct memif_control_channel *cc)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
-	struct memif_msg_queue_elt *e = memif_msg_enq(pmd->cc);
+	struct memif_msg_queue_elt *e = memif_msg_enq(cc);
 	if (e == NULL)
 		return -1;
 
@@ -466,10 +477,10 @@ memif_msg_enq_ack(struct rte_eth_dev *dev)
 }
 
 static int
-memif_msg_enq_init(struct rte_eth_dev *dev)
+memif_msg_enq_init(struct memif_control_channel *cc)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
-	struct memif_msg_queue_elt *e = memif_msg_enq(pmd->cc);
+	struct pmd_internals *pmd = cc->dev->data->dev_private;
+	struct memif_msg_queue_elt *e = memif_msg_enq(cc);
 	memif_msg_init_t *i;
 
 	if (e == NULL)
@@ -489,11 +500,10 @@ memif_msg_enq_init(struct rte_eth_dev *dev)
 }
 
 static int
-memif_msg_enq_add_region(struct rte_eth_dev *dev, uint8_t idx)
+memif_msg_enq_add_region(struct memif_control_channel *cc, uint8_t idx)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
-	struct pmd_process_private *proc_private = dev->process_private;
-	struct memif_msg_queue_elt *e = memif_msg_enq(pmd->cc);
+	struct pmd_process_private *proc_private = cc->dev->process_private;
+	struct memif_msg_queue_elt *e = memif_msg_enq(cc);
 	memif_msg_add_region_t *ar;
 	struct memif_region *mr = proc_private->regions[idx];
 
@@ -510,11 +520,11 @@ memif_msg_enq_add_region(struct rte_eth_dev *dev, uint8_t idx)
 }
 
 static int
-memif_msg_enq_add_ring(struct rte_eth_dev *dev, uint8_t idx,
+memif_msg_enq_add_ring(struct memif_control_channel *cc, uint8_t idx,
 		       memif_ring_type_t type)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
-	struct memif_msg_queue_elt *e = memif_msg_enq(pmd->cc);
+	struct rte_eth_dev *dev = cc->dev;
+	struct memif_msg_queue_elt *e = memif_msg_enq(cc);
 	struct memif_queue *mq;
 	memif_msg_add_ring_t *ar;
 
@@ -538,10 +548,9 @@ memif_msg_enq_add_ring(struct rte_eth_dev *dev, uint8_t idx,
 }
 
 static int
-memif_msg_enq_connect(struct rte_eth_dev *dev)
+memif_msg_enq_connect(struct memif_control_channel *cc)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
-	struct memif_msg_queue_elt *e = memif_msg_enq(pmd->cc);
+	struct memif_msg_queue_elt *e = memif_msg_enq(cc);
 	memif_msg_connect_t *c;
 
 	if (e == NULL)
@@ -549,16 +558,15 @@ memif_msg_enq_connect(struct rte_eth_dev *dev)
 
 	c = &e->msg.connect;
 	e->msg.type = MEMIF_MSG_TYPE_CONNECT;
-	strlcpy((char *)c->if_name, dev->data->name, sizeof(c->if_name));
+	strlcpy((char *)c->if_name, cc->dev->data->name, sizeof(c->if_name));
 
 	return 0;
 }
 
 static int
-memif_msg_enq_connected(struct rte_eth_dev *dev)
+memif_msg_enq_connected(struct memif_control_channel *cc)
 {
-	struct pmd_internals *pmd = dev->data->dev_private;
-	struct memif_msg_queue_elt *e = memif_msg_enq(pmd->cc);
+	struct memif_msg_queue_elt *e = memif_msg_enq(cc);
 	memif_msg_connected_t *c;
 
 	if (e == NULL)
@@ -566,7 +574,7 @@ memif_msg_enq_connected(struct rte_eth_dev *dev)
 
 	c = &e->msg.connected;
 	e->msg.type = MEMIF_MSG_TYPE_CONNECTED;
-	strlcpy((char *)c->if_name, dev->data->name, sizeof(c->if_name));
+	strlcpy((char *)c->if_name, cc->dev->data->name, sizeof(c->if_name));
 
 	return 0;
 }
@@ -590,67 +598,25 @@ memif_intr_unregister_handler(const struct rte_intr_handle *intr_handle, void *a
 	rte_free(cc);
 }
 
-void
-memif_disconnect(struct rte_eth_dev *dev)
+/*
+ * Device-level teardown: mark the link down, close the per-queue interrupt
+ * eventfds and release the shared-memory regions. Must be called with
+ * pmd->cc_lock held so the handler and an application thread can not run it
+ * concurrently; a second call on a torn down device is a no-op. This unmaps,
+ * closes and frees under the spinlock, which is acceptable as only the
+ * interrupt thread and one control thread contend for it.
+ */
+static void
+memif_disconnect_queues(struct rte_eth_dev *dev)
 {
 	struct pmd_internals *pmd = dev->data->dev_private;
-	struct memif_msg_queue_elt *elt, *next;
 	struct memif_queue *mq;
-	struct rte_intr_handle *ih;
 	int i;
-	int ret;
 
 	dev->data->dev_link.link_status = RTE_ETH_LINK_DOWN;
 	pmd->flags &= ~ETH_MEMIF_FLAG_CONNECTING;
 	pmd->flags &= ~ETH_MEMIF_FLAG_CONNECTED;
 
-	rte_spinlock_lock(&pmd->cc_lock);
-	if (pmd->cc != NULL) {
-		/* Clear control message queue (except disconnect message if any). */
-		for (elt = TAILQ_FIRST(&pmd->cc->msg_queue); elt != NULL; elt = next) {
-			next = TAILQ_NEXT(elt, next);
-			if (elt->msg.type != MEMIF_MSG_TYPE_DISCONNECT) {
-				TAILQ_REMOVE(&pmd->cc->msg_queue, elt, next);
-				rte_free(elt);
-			}
-		}
-		/* send disconnect message (if there is any in queue) */
-		memif_msg_send_from_queue(pmd->cc);
-
-		/* at this point, there should be no more messages in queue */
-		if (TAILQ_FIRST(&pmd->cc->msg_queue) != NULL) {
-			MIF_LOG(WARNING,
-				"Unexpected message(s) in message queue.");
-		}
-
-		ih = pmd->cc->intr_handle;
-		if (rte_intr_fd_get(ih) >= 0) {
-			ret = rte_intr_callback_unregister(ih,
-							memif_intr_handler,
-							pmd->cc);
-			/*
-			 * If callback is active (disconnecting based on
-			 * received control message).
-			 */
-			if (ret == -EAGAIN) {
-				ret = rte_intr_callback_unregister_pending(ih,
-							memif_intr_handler,
-							pmd->cc,
-							memif_intr_unregister_handler);
-			} else if (ret > 0) {
-				rte_intr_fd_close(ih);
-				rte_intr_instance_free(ih);
-				rte_free(pmd->cc);
-			}
-			pmd->cc = NULL;
-			if (ret <= 0)
-				MIF_LOG(WARNING,
-					"Failed to unregister control channel callback.");
-		}
-	}
-	rte_spinlock_unlock(&pmd->cc_lock);
-
-	/* unconfig interrupts */
 	for (i = 0; i < pmd->cfg.num_c2s_rings; i++) {
 		if (pmd->role == MEMIF_ROLE_CLIENT) {
 			if (dev->data->tx_queues != NULL)
@@ -695,6 +661,90 @@ memif_disconnect(struct rte_eth_dev *dev)
 
 	MIF_LOG(DEBUG, "Disconnected, id: %d, role: %s.", pmd->id,
 		(pmd->role == MEMIF_ROLE_SERVER) ? "server" : "client");
+}
+
+/* Send the queued DISCONNECT, if any, and drop the other queued messages. */
+static void
+memif_cc_flush(struct memif_control_channel *cc)
+{
+	struct memif_msg_queue_elt *elt, *next;
+
+	for (elt = TAILQ_FIRST(&cc->msg_queue); elt != NULL; elt = next) {
+		next = TAILQ_NEXT(elt, next);
+		if (elt->msg.type != MEMIF_MSG_TYPE_DISCONNECT) {
+			TAILQ_REMOVE(&cc->msg_queue, elt, next);
+			rte_free(elt);
+		}
+	}
+	memif_msg_send_from_queue(cc);
+	if (TAILQ_FIRST(&cc->msg_queue) != NULL)
+		MIF_LOG(WARNING, "Unexpected message(s) in message queue.");
+}
+
+/*
+ * Flush and free a control channel. The caller must have cleared pmd->cc
+ * under cc_lock, which makes it the only thread allowed to free cc. The
+ * optional reason is queued once no other thread can touch cc.
+ *
+ * The callback can not be removed while its handler runs: from the handler
+ * itself the free is deferred until it returns, from an application thread
+ * the handler is waited out first.
+ */
+static void
+memif_cc_release(struct memif_control_channel *cc, const char *reason)
+{
+	struct rte_intr_handle *ih = cc->intr_handle;
+	int ret;
+
+	if (rte_thread_is_intr()) {
+		/* The handler, if running, is this thread: cc is ours. */
+		if (reason != NULL)
+			memif_msg_enq_disconnect(cc, reason, 0);
+		memif_cc_flush(cc);
+		ret = rte_intr_callback_unregister(ih, memif_intr_handler, cc);
+		if (ret == -EAGAIN) {
+			ret = rte_intr_callback_unregister_pending(ih,
+					memif_intr_handler, cc,
+					memif_intr_unregister_handler);
+			if (ret > 0)
+				return;
+		}
+	} else {
+		ret = rte_intr_callback_unregister_sync(ih,
+				memif_intr_handler, cc);
+		if (reason != NULL)
+			memif_msg_enq_disconnect(cc, reason, 0);
+		memif_cc_flush(cc);
+	}
+
+	/*
+	 * -ENOENT: the handler already dropped the callback.
+	 * -EPIPE: removed, only the EAL wake-up write failed.
+	 */
+	if (ret > 0 || ret == -ENOENT || ret == -EPIPE)
+		memif_intr_unregister_handler(ih, cc);
+	else
+		MIF_LOG(WARNING, "Failed to unregister control channel callback.");
+}
+
+void
+memif_disconnect(struct rte_eth_dev *dev, const char *reason)
+{
+	struct pmd_internals *pmd = dev->data->dev_private;
+	struct memif_control_channel *cc;
+
+	/* Whoever clears pmd->cc owns the channel; it may already be gone. */
+	rte_spinlock_lock(&pmd->cc_lock);
+	cc = pmd->cc;
+	pmd->cc = NULL;
+	rte_spinlock_unlock(&pmd->cc_lock);
+
+	if (cc != NULL)
+		memif_cc_release(cc, reason);
+
+	rte_spinlock_lock(&pmd->cc_lock);
+	memif_disconnect_queues(dev);
+	rte_spinlock_unlock(&pmd->cc_lock);
 }
 
 static int
@@ -766,35 +816,35 @@ memif_msg_receive(struct memif_control_channel *cc)
 	case MEMIF_MSG_TYPE_ACK:
 		break;
 	case MEMIF_MSG_TYPE_HELLO:
-		ret = memif_msg_receive_hello(cc->dev, &msg);
+		ret = memif_msg_receive_hello(cc, &msg);
 		if (ret < 0)
 			goto exit;
 		ret = memif_init_regions_and_queues(cc->dev);
 		if (ret < 0)
 			goto exit;
-		ret = memif_msg_enq_init(cc->dev);
+		ret = memif_msg_enq_init(cc);
 		if (ret < 0)
 			goto exit;
 		pmd = cc->dev->data->dev_private;
 		proc_private = cc->dev->process_private;
 		for (i = 0; i < proc_private->regions_num; i++) {
-			ret = memif_msg_enq_add_region(cc->dev, i);
+			ret = memif_msg_enq_add_region(cc, i);
 			if (ret < 0)
 				goto exit;
 		}
 		for (i = 0; i < pmd->run.num_c2s_rings; i++) {
-			ret = memif_msg_enq_add_ring(cc->dev, i,
+			ret = memif_msg_enq_add_ring(cc, i,
 						     MEMIF_RING_C2S);
 			if (ret < 0)
 				goto exit;
 		}
 		for (i = 0; i < pmd->run.num_s2c_rings; i++) {
-			ret = memif_msg_enq_add_ring(cc->dev, i,
+			ret = memif_msg_enq_add_ring(cc, i,
 						     MEMIF_RING_S2C);
 			if (ret < 0)
 				goto exit;
 		}
-		ret = memif_msg_enq_connect(cc->dev);
+		ret = memif_msg_enq_connect(cc);
 		if (ret < 0)
 			goto exit;
 		break;
@@ -806,27 +856,27 @@ memif_msg_receive(struct memif_control_channel *cc)
 		ret = memif_msg_receive_init(cc, &msg);
 		if (ret < 0)
 			goto exit;
-		ret = memif_msg_enq_ack(cc->dev);
+		ret = memif_msg_enq_ack(cc);
 		if (ret < 0)
 			goto exit;
 		break;
 	case MEMIF_MSG_TYPE_ADD_REGION:
 		/* The handler owns the fd from here, on success and on error. */
-		ret = memif_msg_receive_add_region(cc->dev, &msg, afd);
+		ret = memif_msg_receive_add_region(cc, &msg, afd);
 		afd = -1;
 		if (ret < 0)
 			goto exit;
-		ret = memif_msg_enq_ack(cc->dev);
+		ret = memif_msg_enq_ack(cc);
 		if (ret < 0)
 			goto exit;
 		break;
 	case MEMIF_MSG_TYPE_ADD_RING:
 		/* The handler owns the fd from here, on success and on error. */
-		ret = memif_msg_receive_add_ring(cc->dev, &msg, afd);
+		ret = memif_msg_receive_add_ring(cc, &msg, afd);
 		afd = -1;
 		if (ret < 0)
 			goto exit;
-		ret = memif_msg_enq_ack(cc->dev);
+		ret = memif_msg_enq_ack(cc);
 		if (ret < 0)
 			goto exit;
 		break;
@@ -834,7 +884,7 @@ memif_msg_receive(struct memif_control_channel *cc)
 		ret = memif_msg_receive_connect(cc->dev, &msg);
 		if (ret < 0)
 			goto exit;
-		ret = memif_msg_enq_connected(cc->dev);
+		ret = memif_msg_enq_connected(cc);
 		if (ret < 0)
 			goto exit;
 		break;
@@ -868,6 +918,8 @@ static void
 memif_intr_handler(void *arg)
 {
 	struct memif_control_channel *cc = arg;
+	struct pmd_internals *pmd;
+	bool owned;
 	int ret;
 
 	ret = memif_msg_receive(cc);
@@ -898,7 +950,37 @@ memif_intr_handler(void *arg)
 		MIF_LOG(WARNING, "eth dev not allocated");
 		return;
 	}
-	memif_disconnect(cc->dev);
+
+	/*
+	 * Whoever clears pmd->cc under cc_lock owns cc. The device teardown is
+	 * done under the same lock so it can not overlap an application thread
+	 * in memif_disconnect(); after the unlock only cc may be touched, as
+	 * the device may be closed and freed.
+	 */
+	pmd = cc->dev->data->dev_private;
+	rte_spinlock_lock(&pmd->cc_lock);
+	owned = (pmd->cc == cc);
+	if (owned) {
+		pmd->cc = NULL;
+		memif_disconnect_queues(cc->dev);
+	}
+	rte_spinlock_unlock(&pmd->cc_lock);
+
+	if (owned) {
+		memif_cc_release(cc, NULL);
+		return;
+	}
+
+	/*
+	 * The thread that cleared pmd->cc waits for this handler and frees cc.
+	 * Drop the callback now so the EOF fd (level-triggered) can not keep
+	 * re-firing and starve it.
+	 */
+	ret = rte_intr_callback_unregister_pending(cc->intr_handle,
+			memif_intr_handler, cc, NULL);
+	if (ret < 0)
+		MIF_LOG(WARNING,
+			"Failed to defer control channel callback unregister.");
 }
 
 static void
@@ -1214,7 +1296,9 @@ memif_connect_server(struct rte_eth_dev *dev)
 
 	memset(pmd->local_disc_string, 0, ETH_MEMIF_DISC_STRING_SIZE);
 	memset(pmd->remote_disc_string, 0, ETH_MEMIF_DISC_STRING_SIZE);
+	rte_spinlock_lock(&pmd->cc_lock);
 	pmd->flags &= ~ETH_MEMIF_FLAG_DISABLED;
+	rte_spinlock_unlock(&pmd->cc_lock);
 	return 0;
 }
 
@@ -1229,7 +1313,9 @@ memif_connect_client(struct rte_eth_dev *dev)
 
 	memset(pmd->local_disc_string, 0, ETH_MEMIF_DISC_STRING_SIZE);
 	memset(pmd->remote_disc_string, 0, ETH_MEMIF_DISC_STRING_SIZE);
+	rte_spinlock_lock(&pmd->cc_lock);
 	pmd->flags &= ~ETH_MEMIF_FLAG_DISABLED;
+	rte_spinlock_unlock(&pmd->cc_lock);
 
 	sockfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
 	if (sockfd < 0) {
