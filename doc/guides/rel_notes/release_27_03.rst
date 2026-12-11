@@ -55,6 +55,12 @@ New Features
      Also, make sure to start the actual text at the margin.
      =======================================================
 
+* **Updated af_packet net driver.**
+
+  * Added Tx checksum offload for IPv4, UDP and TCP, completed by the kernel
+    through ``PACKET_VNET_HDR``. The header takes 10 bytes from every Rx and Tx
+    frame, so the largest packet for a given ``framesz`` is 10 bytes smaller.
+
 * **Updated Huawei hinic3 ethernet driver.**
 
   * Added vport statistics, including CIR drop, and VF link

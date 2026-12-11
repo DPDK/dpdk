@@ -53,6 +53,9 @@ For multi-queue ports ``PACKET_FANOUT_FLAG_IGNORE_OUTGOING`` is set
 to achieve the same but this only works from Linux 6.2.
 For earlier Linux versions, the PMD does the filtering for multi-queue ports.
 
+The PMD sets PACKET_VNET_HDR, so a 10B ``struct virtio_net_hdr`` precedes the
+packet in each Rx and Tx "frame" and carries the Tx checksum offloads to the kernel.
+
 Because this implementation is based on PACKET_MMAP, and PACKET_MMAP has its
 own pre-requisites, it should be noted that the inner workings of PACKET_MMAP
 should be carefully considered before modifying some of these options (namely,
@@ -93,5 +96,11 @@ Features and Limitations
 *  The PMD will re-insert the VLAN tag transparently to the packet if the kernel
    strips it, as long as the ``RTE_ETH_RX_OFFLOAD_VLAN_STRIP`` is not enabled by the
    application.
+*  The PMD supports ``RTE_ETH_TX_OFFLOAD_IPV4_CKSUM``,
+   ``RTE_ETH_TX_OFFLOAD_UDP_CKSUM`` and ``RTE_ETH_TX_OFFLOAD_TCP_CKSUM``.
+   The PMD computes the IPv4 header checksum and the kernel completes the L4
+   checksum, in the NIC when it supports it. Tunnel offloads are not supported;
+   packets that request checksums with tunnel offload flags, or with IPv6
+   extension headers other than Hop-by-Hop and Destination Options, are dropped.
 *  The PMD will add the kernel packet timestamp with nanoseconds resolution and
    UNIX origo, i.e. time since 1-JAN-1970 UTC, if ``RTE_ETH_RX_OFFLOAD_TIMESTAMP`` is enabled.
