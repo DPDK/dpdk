@@ -9,6 +9,9 @@
 #include <rte_common.h>
 #include <rte_string_fns.h>
 #include <rte_mbuf.h>
+#include <rte_ip.h>
+#include <rte_tcp.h>
+#include <rte_udp.h>
 #include <rte_stdatomic.h>
 #include <ethdev_driver.h>
 #include <ethdev_vdev.h>
@@ -21,6 +24,7 @@
 #include <limits.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/virtio_net.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <net/if_arp.h>
@@ -54,12 +58,16 @@
 #define DFLT_FRAME_SIZE		(1 << 11)
 #define DFLT_FRAME_COUNT	(1 << 9)
 
-/* Rx data starts at tp_mac, past the header aligned as in the kernel's tpacket_rcv() */
+/*
+ * Rx data starts at tp_mac, past the header and the virtio_net_hdr, aligned as in
+ * the kernel's tpacket_rcv().
+ */
 #define ETH_AF_PACKET_RX_FRAME_OVERHEAD \
-	(TPACKET_ALIGN(TPACKET2_HDRLEN + 16) - RTE_ETHER_HDR_LEN)
+	(TPACKET_ALIGN(TPACKET2_HDRLEN + 16) + sizeof(struct virtio_net_hdr) - RTE_ETHER_HDR_LEN)
 
-/* Tx packet data starts right after the frame header */
-#define ETH_AF_PACKET_TX_FRAME_OVERHEAD (TPACKET2_HDRLEN - sizeof(struct sockaddr_ll))
+/* Tx packet data starts right after the frame header and the virtio_net_hdr */
+#define ETH_AF_PACKET_TX_FRAME_OVERHEAD \
+	(TPACKET2_HDRLEN - sizeof(struct sockaddr_ll) + sizeof(struct virtio_net_hdr))
 
 static uint64_t timestamp_dynflag;
 static int timestamp_dynfield_offset = -1;
@@ -338,6 +346,123 @@ tx_ring_status_available(uint32_t tp_status)
 	return tp_status == TP_STATUS_AVAILABLE;
 }
 
+#define AF_PACKET_TX_CKSUM_FLAGS (RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_L4_MASK)
+
+/*
+ * Fill vh for the copy of m at data: the IPv4 header checksum and the L4
+ * pseudo-header are written in data, the kernel completes the L4 checksum.
+ * The mbuf is not written. Returns false if m's offload fields don't match.
+ */
+static inline bool
+af_packet_tx_vnet_hdr(struct virtio_net_hdr *vh, uint8_t *data, const struct rte_mbuf *m)
+{
+	const uint64_t ol_flags = m->ol_flags;
+	const uint32_t l4_off = m->l2_len + m->l3_len;
+	const struct rte_ipv6_hdr *ip6 = NULL;
+	struct rte_ipv6_hdr ph;
+	struct rte_ipv4_hdr *ip = NULL;
+	unaligned_uint16_t *l4_cksum;
+	uint32_t l4_hdr_len, l4_end;
+	uint16_t csum_offset;
+	uint8_t l4_proto;
+
+	memset(vh, 0, sizeof(*vh));
+	if (likely((ol_flags & AF_PACKET_TX_CKSUM_FLAGS) == 0))
+		return true;
+
+	/* l2_len/l3_len describe inner headers for tunnels, which aren't supported */
+	if (unlikely(ol_flags & RTE_MBUF_F_TX_TUNNEL_MASK))
+		return false;
+
+	switch (ol_flags & RTE_MBUF_F_TX_L4_MASK) {
+	case RTE_MBUF_F_TX_UDP_CKSUM:
+		csum_offset = offsetof(struct rte_udp_hdr, dgram_cksum);
+		l4_hdr_len = sizeof(struct rte_udp_hdr);
+		l4_proto = IPPROTO_UDP;
+		break;
+	case RTE_MBUF_F_TX_TCP_CKSUM:
+		csum_offset = offsetof(struct rte_tcp_hdr, cksum);
+		l4_hdr_len = sizeof(struct rte_tcp_hdr);
+		l4_proto = IPPROTO_TCP;
+		break;
+	case RTE_MBUF_F_TX_L4_NO_CKSUM:
+		csum_offset = 0;
+		l4_hdr_len = 0;
+		l4_proto = 0;
+		break;
+	default:
+		return false;
+	}
+
+	/* the L4 length comes from the IP header, which must fit in the packet */
+	if (ol_flags & RTE_MBUF_F_TX_IPV4) {
+		ip = (struct rte_ipv4_hdr *)(data + m->l2_len);
+		if (unlikely(m->l3_len < sizeof(*ip) || l4_off + l4_hdr_len > m->pkt_len ||
+			     rte_ipv4_hdr_len(ip) != m->l3_len))
+			return false;
+		l4_end = m->l2_len + rte_be_to_cpu_16(ip->total_length);
+		if (ol_flags & RTE_MBUF_F_TX_IP_CKSUM) {
+			ip->hdr_checksum = 0;
+			ip->hdr_checksum = rte_ipv4_cksum(ip);
+		}
+	} else if ((ol_flags & (RTE_MBUF_F_TX_IPV6 | RTE_MBUF_F_TX_IP_CKSUM)) ==
+		   RTE_MBUF_F_TX_IPV6) {
+		ip6 = (const struct rte_ipv6_hdr *)(data + m->l2_len);
+		/* l3_len includes any extension headers */
+		if (unlikely(m->l3_len < sizeof(*ip6) || l4_off + l4_hdr_len > m->pkt_len))
+			return false;
+		l4_end = m->l2_len + sizeof(*ip6) + rte_be_to_cpu_16(ip6->payload_len);
+	} else {
+		return false;
+	}
+
+	if (l4_hdr_len == 0)
+		return true;
+	if (unlikely(l4_end < l4_off + l4_hdr_len || l4_end > m->pkt_len))
+		return false;
+
+	/* the headers must lead to the requested L4 protocol at l4_off */
+	if (ip != NULL) {
+		if (unlikely(ip->next_proto_id != l4_proto))
+			return false;
+	} else {
+		uint32_t off = m->l2_len + sizeof(ph);
+		uint8_t nh = ip6->proto;
+
+		/* only Hop-by-Hop and Destination Options; Routing changes the pseudo-header */
+		while (off < l4_off) {
+			if (nh != IPPROTO_HOPOPTS && nh != IPPROTO_DSTOPTS)
+				return false;
+			nh = data[off];
+			off += 8 * (data[off + 1] + 1);
+		}
+		if (unlikely(off != l4_off || nh != l4_proto))
+			return false;
+		/* after extension headers: pseudo-header of the L4 length and protocol */
+		if (unlikely(m->l3_len != sizeof(ph))) {
+			ph = *ip6;
+			ph.payload_len = rte_cpu_to_be_16(l4_end - l4_off);
+			ph.proto = l4_proto;
+			ip6 = &ph;
+		}
+	}
+
+	l4_cksum = (unaligned_uint16_t *)(data + l4_off + csum_offset);
+	if (unlikely(l4_end != m->pkt_len)) {
+		/* padding or a trailer follows; the kernel would sum it too, so sum here */
+		*l4_cksum = 0;
+		*l4_cksum = ip != NULL ? rte_ipv4_udptcp_cksum(ip, data + l4_off) :
+			rte_ipv6_udptcp_cksum(ip6, data + l4_off);
+		return true;
+	}
+	*l4_cksum = ip != NULL ? rte_ipv4_phdr_cksum(ip, 0) : rte_ipv6_phdr_cksum(ip6, 0);
+	vh->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+	vh->hdr_len = l4_off + l4_hdr_len;
+	vh->csum_start = l4_off;
+	vh->csum_offset = csum_offset;
+	return true;
+}
+
 /*
  * Callback to handle sending packets through a real NIC.
  */
@@ -346,7 +471,7 @@ eth_af_packet_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 {
 	struct tpacket2_hdr *ppd;
 	struct rte_mbuf *mbuf;
-	uint8_t *pbuf;
+	uint8_t *data, *pbuf;
 	unsigned int framecount, framenum;
 	struct pkt_tx_queue *pkt_q = queue;
 	uint16_t num_tx = 0;
@@ -372,8 +497,9 @@ eth_af_packet_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 		if (unlikely(!tx_ring_status_available(tpacket_read_status(ppd))))
 			break;
 
-		/* copy the tx frame data */
-		pbuf = (uint8_t *)ppd + ETH_AF_PACKET_TX_FRAME_OVERHEAD;
+		/* copy the tx frame data, after the virtio_net_hdr */
+		data = (uint8_t *)ppd + ETH_AF_PACKET_TX_FRAME_OVERHEAD;
+		pbuf = data;
 
 		struct rte_mbuf *tmp_mbuf = mbuf;
 		while (tmp_mbuf) {
@@ -383,8 +509,13 @@ eth_af_packet_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 			tmp_mbuf = tmp_mbuf->next;
 		}
 
-		ppd->tp_len = mbuf->pkt_len;
-		ppd->tp_snaplen = mbuf->pkt_len;
+		/* drop if the offload fields don't match the packet; the frame is reused */
+		if (unlikely(!af_packet_tx_vnet_hdr((struct virtio_net_hdr *)(data -
+				sizeof(struct virtio_net_hdr)), data, mbuf)))
+			continue;
+
+		ppd->tp_len = mbuf->pkt_len + sizeof(struct virtio_net_hdr);
+		ppd->tp_snaplen = ppd->tp_len;
 
 		/* release incoming frame and advance ring buffer */
 		tpacket_write_status(ppd, TP_STATUS_SEND_REQUEST);
@@ -487,7 +618,10 @@ eth_dev_info(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->max_tx_queues = (uint16_t)internals->nb_queues;
 	dev_info->min_rx_bufsize = 0;
 	dev_info->tx_offload_capa = RTE_ETH_TX_OFFLOAD_MULTI_SEGS |
-		RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
+		RTE_ETH_TX_OFFLOAD_VLAN_INSERT |
+		RTE_ETH_TX_OFFLOAD_IPV4_CKSUM |
+		RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
+		RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
 	dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
 		RTE_ETH_RX_OFFLOAD_TIMESTAMP |
 		RTE_ETH_RX_OFFLOAD_SCATTER;
@@ -915,7 +1049,7 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 	struct tpacket_req *req;
 	struct pkt_rx_queue *rx_queue;
 	struct pkt_tx_queue *tx_queue;
-	int rc, tpver, discard;
+	int rc, tpver, discard, vnet_hdr;
 	int qsockfd = -1;
 	unsigned int i, q, rdsize;
 	int fanout_arg;
@@ -1074,6 +1208,17 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 					name, pair->value);
 				goto error;
 			}
+		}
+
+		/* must be set before the rings are created */
+		vnet_hdr = 1;
+		rc = setsockopt(qsockfd, SOL_PACKET, PACKET_VNET_HDR,
+				&vnet_hdr, sizeof(vnet_hdr));
+		if (rc == -1) {
+			PMD_LOG_ERRNO(ERR,
+				"%s: could not set PACKET_VNET_HDR on AF_PACKET socket for %s",
+				name, pair->value);
+			goto error;
 		}
 
 		rc = setsockopt(qsockfd, SOL_PACKET, PACKET_RX_RING, req, sizeof(*req));
