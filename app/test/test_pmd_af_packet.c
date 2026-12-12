@@ -7,6 +7,7 @@
 #include <inttypes.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <linux/if.h>
 #include <linux/if_packet.h>
 #include <linux/if_tun.h>
@@ -82,6 +83,7 @@ struct tag_count {
 /* Test device names */
 #define AF_PACKET_DEV_NAME "net_af_packet_test"
 #define TAP_DEV_NAME "dpdkafptest"
+#define TAP_VNET_DEV_NAME "dpdkafpvnet"
 
 /* Frames built by fill_seq_frame(), with an IEEE local experimental EtherType */
 #define TEST_ETHER_TYPE 0x88B5
@@ -114,11 +116,11 @@ static bool port_created;
 static bool port_started;
 
 /*
- * Create a TAP interface for testing.
+ * Create a TAP interface for testing, with extra TUNSETIFF flags.
  * Returns fd on success, -1 on failure.
  */
 static int
-create_tap_interface(const char *name)
+create_tap_interface(const char *name, short flags)
 {
 	struct ifreq ifr;
 	int fd, ret;
@@ -131,7 +133,7 @@ create_tap_interface(const char *name)
 	}
 
 	memset(&ifr, 0, sizeof(ifr));
-	ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
+	ifr.ifr_flags = IFF_TAP | IFF_NO_PI | flags;
 	snprintf(ifr.ifr_name, IFNAMSIZ, "%s", name);
 
 	ret = ioctl(fd, TUNSETIFF, &ifr);
@@ -436,19 +438,18 @@ layout_devargs(char *buf, size_t size, const char *extra)
 	return framecnt;
 }
 
-/* Helper: Create, configure and start an extra af_packet port on the TAP. */
+/* Helper: Create, configure and start an extra af_packet port with conf. */
 static int
-create_test_port(const char *name, const char *args, uint64_t tx_offloads,
-		 uint16_t *pid)
+create_test_port_conf(const char *name, const char *args,
+		      const struct rte_eth_conf *conf, uint16_t *pid)
 {
-	struct rte_eth_conf conf = { .txmode.offloads = tx_offloads };
 	int ret;
 
 	ret = create_af_packet_port(name, args, pid);
 	if (ret != 0)
 		return ret;
 
-	ret = rte_eth_dev_configure(*pid, 1, 1, &conf);
+	ret = rte_eth_dev_configure(*pid, 1, 1, conf);
 	if (ret == 0)
 		ret = rte_eth_rx_queue_setup(*pid, 0, RING_SIZE,
 					     rte_eth_dev_socket_id(*pid), NULL, mp);
@@ -462,6 +463,16 @@ create_test_port(const char *name, const char *args, uint64_t tx_offloads,
 		destroy_test_port(name, *pid);
 	}
 	return ret;
+}
+
+/* Helper: Create, configure and start an extra af_packet port on the TAP. */
+static int
+create_test_port(const char *name, const char *args, uint64_t tx_offloads,
+		 uint16_t *pid)
+{
+	struct rte_eth_conf conf = { .txmode.offloads = tx_offloads };
+
+	return create_test_port_conf(name, args, &conf, pid);
 }
 
 /*
@@ -691,7 +702,7 @@ test_af_packet_setup(void)
 	}
 
 	/* Create TAP interface for testing */
-	tap_fd = create_tap_interface(TAP_DEV_NAME);
+	tap_fd = create_tap_interface(TAP_DEV_NAME, 0);
 	if (tap_fd >= 0)
 		tap_created = true;
 	else {
@@ -2465,6 +2476,184 @@ out:
 	return ret;
 }
 
+/* Rx checksum test frames: two seq frames, then IPv4 TCP frames with id as source port */
+enum { RXCK_PARTIAL, RXCK_PLAIN, RXCK_TCP, RXCK_BAD_IP, RXCK_NB };
+#define RXCK_TCP_DST_PORT 0x4321
+#define RXCK_FLAGS_MASK (RTE_MBUF_F_RX_L4_CKSUM_MASK | RTE_MBUF_F_RX_IP_CKSUM_MASK)
+
+/* Helper: Build Rx checksum test frame id and its virtio_net_hdr. Returns its length. */
+static size_t
+build_rx_cksum_frame(uint8_t *frame, unsigned int id, struct virtio_net_hdr *vh)
+{
+	struct rte_ether_hdr *eth = (struct rte_ether_hdr *)frame;
+	struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr *)(eth + 1);
+	struct rte_tcp_hdr *tcp = (struct rte_tcp_hdr *)(ip + 1);
+
+	memset(vh, 0, sizeof(*vh));
+	if (id < RXCK_TCP) {
+		/* partial: the kernel only needs csum_start past a minimum IP header */
+		if (id == RXCK_PARTIAL) {
+			vh->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+			vh->csum_start = sizeof(*eth) + sizeof(*ip);
+		}
+		fill_seq_frame(frame, TEST_FRAME_LEN, &FD_MAC_TAG, id);
+		return TEST_FRAME_LEN;
+	}
+
+	/* exact IP length, ID 0 and DF so GRO checks the TCP checksum */
+	memset(frame, 0, sizeof(*eth) + sizeof(*ip) + sizeof(*tcp));
+	memset(&eth->dst_addr, 0xFF, RTE_ETHER_ADDR_LEN);
+	rte_ether_addr_copy(&FD_MAC_TAG, &eth->src_addr);
+	eth->ether_type = rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4);
+	ip->version_ihl = RTE_IPV4_VHL_DEF;
+	ip->total_length = rte_cpu_to_be_16(sizeof(*ip) + sizeof(*tcp));
+	ip->fragment_offset = rte_cpu_to_be_16(RTE_IPV4_HDR_DF_FLAG);
+	ip->time_to_live = 64;
+	ip->next_proto_id = IPPROTO_TCP;
+	ip->src_addr = rte_cpu_to_be_32(RTE_IPV4(10, 0, 0, 1));
+	ip->dst_addr = rte_cpu_to_be_32(RTE_IPV4(10, 0, 0, 2));
+	tcp->src_port = rte_cpu_to_be_16(id);
+	tcp->dst_port = rte_cpu_to_be_16(RXCK_TCP_DST_PORT);
+	tcp->data_off = (sizeof(*tcp) / 4) << 4;
+	tcp->tcp_flags = RTE_TCP_ACK_FLAG;
+	tcp->cksum = rte_ipv4_udptcp_cksum(ip, tcp);
+	ip->hdr_checksum = rte_ipv4_cksum(ip);
+	if (id == RXCK_BAD_IP)
+		ip->hdr_checksum ^= 0xffff;
+	return sizeof(*eth) + sizeof(*ip) + sizeof(*tcp);
+}
+
+/* Helper: Return the id of a frame from build_rx_cksum_frame(), or -1. */
+static int
+rx_cksum_frame_id(const uint8_t *frame, size_t len)
+{
+	const struct rte_ether_hdr *eth = (const struct rte_ether_hdr *)frame;
+	const struct rte_tcp_hdr *tcp;
+	int64_t seq;
+	uint16_t id;
+
+	seq = check_seq_frame(frame, len, &FD_MAC_TAG, TEST_FRAME_LEN);
+	if (seq >= 0 && seq < RXCK_TCP)
+		return seq;
+	if (len < sizeof(*eth) + sizeof(struct rte_ipv4_hdr) + sizeof(*tcp) ||
+	    eth->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4) ||
+	    !rte_is_same_ether_addr(&eth->src_addr, &FD_MAC_TAG))
+		return -1;
+	tcp = (const struct rte_tcp_hdr *)(frame + sizeof(*eth) + sizeof(struct rte_ipv4_hdr));
+	id = rte_be_to_cpu_16(tcp->src_port);
+	if (tcp->dst_port != rte_cpu_to_be_16(RXCK_TCP_DST_PORT) || id < RXCK_TCP || id >= RXCK_NB)
+		return -1;
+	return id;
+}
+
+/*
+ * Helper: Inject the Rx checksum test frames through fd and check the L4 and
+ * IP checksum flags the port reports for each.
+ */
+static int
+check_rx_cksum_flags(int fd, uint16_t pid, const uint64_t *expect)
+{
+	uint8_t frame[TEST_FRAME_LEN];
+	struct virtio_net_hdr vh;
+	struct iovec iov[2] = {
+		{ .iov_base = &vh, .iov_len = sizeof(vh) },
+		{ .iov_base = frame },
+	};
+	struct rte_mbuf *bufs[BURST_SIZE];
+	bool seen[RXCK_NB] = { false };
+	unsigned int i, nb_seen = 0;
+	uint64_t elapsed, flags;
+	uint16_t j, nb_rx;
+	int id, ret = TEST_SUCCESS;
+
+	for (i = 0; i < RXCK_NB; i++) {
+		iov[1].iov_len = build_rx_cksum_frame(frame, i, &vh);
+		if (writev(fd, iov, RTE_DIM(iov)) != (ssize_t)(sizeof(vh) + iov[1].iov_len)) {
+			printf("TAP write failed: %s\n", strerror(errno));
+			return TEST_FAILED;
+		}
+	}
+
+	for (elapsed = 0; nb_seen < RXCK_NB && elapsed < TAP_READ_TIMEOUT_US;
+	     elapsed += STATS_POLL_INTERVAL_US) {
+		nb_rx = rte_eth_rx_burst(pid, 0, bufs, BURST_SIZE);
+		for (j = 0; j < nb_rx; j++) {
+			id = rx_cksum_frame_id(rte_pktmbuf_mtod(bufs[j], uint8_t *),
+					       rte_pktmbuf_data_len(bufs[j]));
+			if (id < 0 || seen[id])
+				continue;
+			seen[id] = true;
+			nb_seen++;
+			flags = bufs[j]->ol_flags & RXCK_FLAGS_MASK;
+			if (flags != expect[id]) {
+				printf("Frame %d: cksum flags 0x%" PRIx64 ", expected 0x%" PRIx64 "\n",
+				       id, flags, expect[id]);
+				ret = TEST_FAILED;
+			}
+		}
+		rte_pktmbuf_free_bulk(bufs, nb_rx);
+		if (nb_rx == 0)
+			rte_delay_us_block(STATS_POLL_INTERVAL_US);
+	}
+	if (nb_seen < RXCK_NB) {
+		printf("RX: %u of %u frames arrived\n", nb_seen, RXCK_NB);
+		return TEST_FAILED;
+	}
+	return ret;
+}
+
+/*
+ * Test: Rx checksum status, through a TAP with IFF_NAPI so GRO checks TCP
+ * checksums. A partial frame (NEEDS_CSUM) is reported as L4 checksum none, a
+ * TCP frame GRO verified as L4 checksum good, and IPv4 headers as IP checksum
+ * good or bad. With the offloads disabled no flags are reported.
+ */
+static int
+test_af_packet_rx_cksum(void)
+{
+	static const uint64_t enabled[RXCK_NB] = {
+		[RXCK_PARTIAL] = RTE_MBUF_F_RX_L4_CKSUM_NONE,
+		[RXCK_PLAIN] = 0,
+		[RXCK_TCP] = RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_GOOD,
+		[RXCK_BAD_IP] = RTE_MBUF_F_RX_IP_CKSUM_BAD,
+	};
+	static const uint64_t disabled[RXCK_NB] = { 0 };
+	const char *name = "net_af_packet_rx_cksum";
+	struct rte_eth_conf conf = {
+		.rxmode.offloads = RTE_ETH_RX_OFFLOAD_IPV4_CKSUM |
+			RTE_ETH_RX_OFFLOAD_UDP_CKSUM | RTE_ETH_RX_OFFLOAD_TCP_CKSUM,
+	};
+	uint16_t pid;
+	int fd, ret;
+
+	if (!tap_created) {
+		printf("SKIPPED: TAP interface not available (need root)\n");
+		return TEST_SKIPPED;
+	}
+
+	fd = create_tap_interface(TAP_VNET_DEV_NAME, IFF_VNET_HDR | IFF_NAPI);
+	if (fd < 0) {
+		printf("SKIPPED: TAP interface with IFF_VNET_HDR and IFF_NAPI not available\n");
+		return TEST_SKIPPED;
+	}
+
+	ret = create_test_port_conf(name, "iface=" TAP_VNET_DEV_NAME, &conf, &pid);
+	if (ret == 0) {
+		ret = check_rx_cksum_flags(fd, pid, enabled);
+		destroy_test_port(name, pid);
+	}
+	if (ret == 0) {
+		conf.rxmode.offloads = 0;
+		ret = create_test_port_conf(name, "iface=" TAP_VNET_DEV_NAME, &conf, &pid);
+		if (ret == 0) {
+			ret = check_rx_cksum_flags(fd, pid, disabled);
+			destroy_test_port(name, pid);
+		}
+	}
+	destroy_tap_interface(fd);
+	return ret == 0 ? TEST_SUCCESS : TEST_FAILED;
+}
+
 static struct unit_test_suite af_packet_test_suite = {
 	.suite_name = "AF_PACKET PMD Unit Test Suite",
 	.setup = test_af_packet_setup,
@@ -2495,6 +2684,7 @@ static struct unit_test_suite af_packet_test_suite = {
 		TEST_CASE(test_af_packet_tx_mbuf_accounting),
 		TEST_CASE(test_af_packet_tx_ring_full),
 		TEST_CASE(test_af_packet_tx_cksum),
+		TEST_CASE(test_af_packet_rx_cksum),
 		TEST_CASE(test_af_packet_qdisc_bypass),
 		TEST_CASE(test_af_packet_multi_queue),
 		TEST_CASE(test_af_packet_fanout_modes),

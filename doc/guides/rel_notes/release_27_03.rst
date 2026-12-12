@@ -60,6 +60,8 @@ New Features
   * Added Tx checksum offload for IPv4, UDP and TCP, completed by the kernel
     through ``PACKET_VNET_HDR``. The header takes 10 bytes from every Rx and Tx
     frame, so the largest packet for a given ``framesz`` is 10 bytes smaller.
+  * Added Rx L4 checksum status reported by the kernel, and Rx IPv4 header
+    checksum verification.
 
 * **Updated Huawei hinic3 ethernet driver.**
 
