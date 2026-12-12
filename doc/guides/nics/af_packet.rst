@@ -102,5 +102,13 @@ Features and Limitations
    checksum, in the NIC when it supports it. Tunnel offloads are not supported;
    packets that request checksums with tunnel offload flags, or with IPv6
    extension headers other than Hop-by-Hop and Destination Options, are dropped.
+*  With ``RTE_ETH_RX_OFFLOAD_UDP_CKSUM`` or ``RTE_ETH_RX_OFFLOAD_TCP_CKSUM``
+   enabled, the PMD reports the checksum status from the Rx ``virtio_net_hdr``:
+   ``RTE_MBUF_F_RX_L4_CKSUM_GOOD`` when the NIC or kernel verified the L4
+   checksum (``CHECKSUM_UNNECESSARY``), ``RTE_MBUF_F_RX_L4_CKSUM_NONE`` for
+   packets from the local stack whose checksum is not yet filled in, and
+   unknown otherwise.
+   With ``RTE_ETH_RX_OFFLOAD_IPV4_CKSUM`` enabled, the PMD verifies the IPv4
+   header checksum, which the kernel does not report.
 *  The PMD will add the kernel packet timestamp with nanoseconds resolution and
    UNIX origo, i.e. time since 1-JAN-1970 UTC, if ``RTE_ETH_RX_OFFLOAD_TIMESTAMP`` is enabled.
