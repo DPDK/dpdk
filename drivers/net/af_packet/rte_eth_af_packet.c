@@ -85,6 +85,8 @@ struct __rte_cache_aligned pkt_rx_queue {
 	uint8_t vlan_strip;
 	uint8_t timestamp_offloading;
 	uint8_t scatter_enabled;
+	uint8_t rx_cksum;
+	uint8_t rx_ip_cksum;
 	uint8_t ignore_outgoing;
 
 	volatile unsigned long rx_pkts;
@@ -121,6 +123,8 @@ struct pmd_internals {
 	struct pkt_tx_queue *tx_queue;
 	uint8_t vlan_strip;
 	uint8_t timestamp_offloading;
+	uint8_t rx_cksum;
+	uint8_t rx_ip_cksum;
 };
 
 static const char *valid_arguments[] = {
@@ -203,6 +207,37 @@ tpacket_write_status(struct tpacket2_hdr *ppd, uint32_t status)
 {
 	rte_atomic_store_explicit((uint32_t __rte_atomic *)&ppd->tp_status, status,
 			rte_memory_order_release);
+}
+
+/* Verify the IPv4 header checksum, which the kernel does not report, in the frame */
+static inline uint64_t
+af_packet_rx_ip_cksum(const uint8_t *data, uint32_t len)
+{
+	const struct rte_ether_hdr *eth = (const struct rte_ether_hdr *)data;
+	const struct rte_ipv4_hdr *ip;
+	uint32_t l2_len = sizeof(*eth);
+	uint16_t type;
+	int i;
+
+	if (unlikely(len < l2_len))
+		return RTE_MBUF_F_RX_IP_CKSUM_UNKNOWN;
+	type = eth->ether_type;
+	/* the kernel usually strips the outer tag; skip up to two left in the data */
+	for (i = 0; i < 2 && (type == RTE_BE16(RTE_ETHER_TYPE_VLAN) ||
+			      type == RTE_BE16(RTE_ETHER_TYPE_QINQ)); i++) {
+		if (unlikely(len < l2_len + sizeof(struct rte_vlan_hdr)))
+			return RTE_MBUF_F_RX_IP_CKSUM_UNKNOWN;
+		type = ((const struct rte_vlan_hdr *)(data + l2_len))->eth_proto;
+		l2_len += sizeof(struct rte_vlan_hdr);
+	}
+	if (type != RTE_BE16(RTE_ETHER_TYPE_IPV4))
+		return RTE_MBUF_F_RX_IP_CKSUM_UNKNOWN;
+
+	ip = (const struct rte_ipv4_hdr *)(data + l2_len);
+	if (unlikely(len < l2_len + sizeof(*ip) || rte_ipv4_hdr_len(ip) < sizeof(*ip) ||
+		     len < l2_len + rte_ipv4_hdr_len(ip)))
+		return RTE_MBUF_F_RX_IP_CKSUM_BAD;
+	return rte_ipv4_cksum(ip) == 0 ? RTE_MBUF_F_RX_IP_CKSUM_GOOD : RTE_MBUF_F_RX_IP_CKSUM_BAD;
 }
 
 static uint16_t
@@ -296,6 +331,22 @@ eth_af_packet_rx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 				}
 			}
 		}
+
+		/*
+		 * The kernel sets DATA_VALID only for CHECKSUM_UNNECESSARY; before Linux 6.1
+		 * TP_STATUS_CSUM_VALID also covers unchecked CHECKSUM_COMPLETE, so it isn't used.
+		 */
+		if (pkt_q->rx_cksum) {
+			const struct virtio_net_hdr *vh = (const struct virtio_net_hdr *)
+				((uint8_t *)ppd + ppd->tp_mac - sizeof(*vh));
+
+			if (vh->flags & VIRTIO_NET_HDR_F_DATA_VALID)
+				mbuf->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_GOOD;
+			else if (vh->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)
+				mbuf->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_NONE;
+		}
+		if (pkt_q->rx_ip_cksum)
+			mbuf->ol_flags |= af_packet_rx_ip_cksum(pbuf, pkt_len);
 
 		/* add kernel provided timestamp when offloading is enabled */
 		if (pkt_q->timestamp_offloading) {
@@ -600,6 +651,9 @@ eth_dev_configure(struct rte_eth_dev *dev)
 
 	internals->vlan_strip = !!(rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP);
 	internals->timestamp_offloading = !!(rxmode->offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP);
+	internals->rx_cksum = !!(rxmode->offloads &
+		(RTE_ETH_RX_OFFLOAD_UDP_CKSUM | RTE_ETH_RX_OFFLOAD_TCP_CKSUM));
+	internals->rx_ip_cksum = !!(rxmode->offloads & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM);
 	return 0;
 }
 
@@ -624,7 +678,10 @@ eth_dev_info(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 		RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
 	dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
 		RTE_ETH_RX_OFFLOAD_TIMESTAMP |
-		RTE_ETH_RX_OFFLOAD_SCATTER;
+		RTE_ETH_RX_OFFLOAD_SCATTER |
+		RTE_ETH_RX_OFFLOAD_IPV4_CKSUM |
+		RTE_ETH_RX_OFFLOAD_UDP_CKSUM |
+		RTE_ETH_RX_OFFLOAD_TCP_CKSUM;
 
 	return 0;
 }
@@ -818,6 +875,8 @@ eth_rx_queue_setup(struct rte_eth_dev *dev,
 	pkt_q->in_port = dev->data->port_id;
 	pkt_q->vlan_strip = internals->vlan_strip;
 	pkt_q->timestamp_offloading = internals->timestamp_offloading;
+	pkt_q->rx_cksum = internals->rx_cksum;
+	pkt_q->rx_ip_cksum = internals->rx_ip_cksum;
 	pkt_q->scatter_enabled = scatter_enabled;
 
 	return 0;
