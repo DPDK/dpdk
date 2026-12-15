@@ -155,6 +155,21 @@ gve_rx_set_mbuf_ptype(struct gve_priv *priv, struct rte_mbuf *rx_mbuf,
 	}
 }
 
+static inline bool
+gve_rx_seg_invalid_dqo(volatile struct gve_rx_compl_desc_dqo *rx_desc,
+		       struct gve_rx_queue *rxq, bool is_eop,
+		       uint16_t frag_len)
+{
+	bool is_first_seg = (rxq->ctx.mbuf_head == NULL);
+	bool unexpected_multiseg = is_first_seg && !is_eop && !rxq->scatter;
+	bool max_segs_exceeded = rxq->ctx.mbuf_head != NULL &&
+				 rxq->ctx.mbuf_head->nb_segs >= RTE_MBUF_MAX_NB_SEGS;
+	bool len_exceeded = frag_len > rxq->rx_buf_len;
+
+	return rx_desc->rx_error != 0 || unexpected_multiseg ||
+	       max_segs_exceeded || len_exceeded;
+}
+
 uint16_t
 gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 {
@@ -162,9 +177,10 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 	struct gve_rx_queue *rxq;
 	uint64_t last_sync = 0;
 	struct gve_priv *priv;
+	struct rte_mbuf *pkt;
 	struct rte_mbuf *rxm;
 	uint16_t rx_buf_id;
-	uint16_t pkt_len;
+	uint16_t frag_len;
 	uint16_t rx_id;
 	uint16_t nb_rx;
 	uint64_t bytes;
@@ -201,6 +217,7 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 
 		rx_buf_id = rte_le_to_cpu_16(rx_desc->buf_id);
 		is_eop = rx_desc->end_of_packet != 0;
+		frag_len = rte_le_to_cpu_16(rx_desc->packet_len);
 		rxm = NULL;
 
 		if (unlikely(rx_buf_id >= rxq->nb_rx_desc)) {
@@ -228,7 +245,8 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 		}
 
 		if (!rxq->ctx.drop_pkt &&
-		    unlikely(rx_desc->rx_error != 0 || !is_eop)) {
+		    unlikely(gve_rx_seg_invalid_dqo(rx_desc, rxq, is_eop,
+						    frag_len))) {
 			rxq->stats.errors++;
 			rxq->ctx.drop_pkt = true;
 		}
@@ -236,19 +254,38 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 		if (unlikely(rxq->ctx.drop_pkt)) {
 			if (rxm != NULL)
 				rte_pktmbuf_free(rxm);
+			if (rxq->ctx.mbuf_head != NULL) {
+				rte_pktmbuf_free(rxq->ctx.mbuf_head);
+				rxq->ctx.mbuf_head = NULL;
+				rxq->ctx.mbuf_tail = NULL;
+			}
 			if (is_eop)
 				gve_rx_ctx_clear(&rxq->ctx);
 			continue;
 		}
 
-		pkt_len = rte_le_to_cpu_16(rx_desc->packet_len);
-		rxm->pkt_len = pkt_len;
-		rxm->data_len = pkt_len;
-		rxm->port = rxq->port_id;
-		gve_rx_set_mbuf_ptype(rxq->hw, rxm, rx_desc);
-		rxm->ol_flags = RTE_MBUF_F_RX_RSS_HASH;
-		gve_parse_csum_ol_flags(rxm, rx_desc);
-		rxm->hash.rss = rte_le_to_cpu_32(rx_desc->hash);
+		rxm->data_len = frag_len;
+		if (rxq->ctx.mbuf_head == NULL) {
+			rxq->ctx.mbuf_head = rxm;
+			rxq->ctx.mbuf_tail = rxm;
+			rxm->nb_segs = 1;
+			rxm->pkt_len = frag_len;
+			rxm->port = rxq->port_id;
+		} else {
+			rxq->ctx.mbuf_head->nb_segs++;
+			rxq->ctx.mbuf_head->pkt_len += frag_len;
+			rxq->ctx.mbuf_tail->next = rxm;
+			rxq->ctx.mbuf_tail = rxm;
+		}
+
+		if (!is_eop)
+			continue;
+
+		pkt = rxq->ctx.mbuf_head;
+		gve_rx_set_mbuf_ptype(priv, pkt, rx_desc);
+		pkt->ol_flags = RTE_MBUF_F_RX_RSS_HASH;
+		gve_parse_csum_ol_flags(pkt, rx_desc);
+		pkt->hash.rss = rte_le_to_cpu_32(rx_desc->hash);
 
 		if (last_sync != 0 &&
 		    (rx_desc->ts_sub_nsecs_low & GVE_DQO_RX_HWTSTAMP_VALID) &&
@@ -256,12 +293,14 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 			uint32_t ts = rte_le_to_cpu_32(rx_desc->ts);
 			uint64_t full_ts = gve_reconstruct_ts(last_sync, ts);
 
-			*RTE_MBUF_DYNFIELD(rxm, priv->mbuf_timestamp_offset, uint64_t *) = full_ts;
-			rxm->ol_flags |= priv->mbuf_timestamp_mask;
+			*RTE_MBUF_DYNFIELD(pkt, priv->mbuf_timestamp_offset,
+					   uint64_t *) = full_ts;
+			pkt->ol_flags |= priv->mbuf_timestamp_mask;
 		}
 
-		rx_pkts[nb_rx++] = rxm;
-		bytes += pkt_len;
+		rx_pkts[nb_rx++] = pkt;
+		bytes += pkt->pkt_len;
+		gve_rx_ctx_clear(&rxq->ctx);
 	}
 
 	rxq->rx_tail = rx_id;
@@ -286,6 +325,8 @@ gve_release_rxq_mbufs_dqo(struct gve_rx_queue *rxq)
 		}
 	}
 
+	if (rxq->ctx.mbuf_head != NULL)
+		rte_pktmbuf_free(rxq->ctx.mbuf_head);
 	gve_rx_ctx_clear(&rxq->ctx);
 
 	rxq->nb_avail = rxq->nb_rx_desc;
@@ -366,6 +407,7 @@ gve_rx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 	struct gve_rx_queue *rxq;
 	uint16_t free_thresh;
 	uint16_t rx_buf_len;
+	uint64_t offloads;
 	int err = 0;
 
 	/* Ring size is required to be a power of two. */
@@ -375,16 +417,17 @@ gve_rx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 		return -EINVAL;
 	}
 
-	/* Without Rx scatter support on DQO, each Rx buffer must fit the
+	/* Without Rx scatter enabled, each DQO Rx buffer must fit the
 	 * configured port MTU. Larger frames delivered by the device are
 	 * dropped in the Rx datapath.
 	 */
+	offloads = dev->data->dev_conf.rxmode.offloads | conf->offloads;
 	rx_buf_len = gve_rx_buf_len_dqo(pool);
-	if (gve_rx_dqo_needs_scatter(dev->data->mtu, rx_buf_len)) {
+	if (!(offloads & RTE_ETH_RX_OFFLOAD_SCATTER) &&
+	    gve_rx_dqo_needs_scatter(dev->data->mtu, rx_buf_len)) {
 		PMD_DRV_LOG(ERR,
-			    "MTU %u needs at least %u byte Rx buffers (got %u)",
-			    dev->data->mtu, dev->data->mtu + RTE_ETHER_HDR_LEN,
-			    rx_buf_len);
+			    "MTU %u needs Rx scatter with %u byte Rx buffers",
+			    dev->data->mtu, rx_buf_len);
 		return -EINVAL;
 	}
 
@@ -405,8 +448,7 @@ gve_rx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 	}
 
 	/* Setup hardware timestamping if enabled */
-	if ((conf->offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) ||
-	    (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP))
+	if (offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP)
 		rxq->timestamp_enabled = true;
 
 	/* check free_thresh here */
@@ -414,7 +456,7 @@ gve_rx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 			conf->rx_free_thresh : GVE_DEFAULT_RX_FREE_THRESH;
 	if (free_thresh >= nb_desc) {
 		PMD_DRV_LOG(ERR, "rx_free_thresh (%u) must be less than nb_desc (%u).",
-			    free_thresh, rxq->nb_rx_desc);
+			    free_thresh, nb_desc);
 		err = -EINVAL;
 		goto free_rxq;
 	}
@@ -424,6 +466,9 @@ gve_rx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 	rxq->queue_id = queue_id;
 	rxq->port_id = dev->data->port_id;
 	rxq->ntfy_id = hw->num_ntfy_blks / 2 + queue_id;
+	rxq->scatter = !!(offloads & RTE_ETH_RX_OFFLOAD_SCATTER);
+	if (rxq->scatter)
+		dev->data->scattered_rx = 1;
 
 	rxq->mpool = pool;
 	rxq->hw = hw;
