@@ -595,6 +595,21 @@ gve_tx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 	uint16_t sw_size;
 	int err = 0;
 
+	/* Ring size is required to be a power of two. */
+	if (!rte_is_power_of_2(nb_desc)) {
+		PMD_DRV_LOG(ERR, "Invalid ring size %u. GVE ring size must be a power of 2.",
+			    nb_desc);
+		return -EINVAL;
+	}
+
+	/* need to check free_thresh here */
+	free_thresh = conf->tx_free_thresh ?
+			conf->tx_free_thresh : GVE_DEFAULT_TX_FREE_THRESH;
+	rs_thresh = conf->tx_rs_thresh ?
+			conf->tx_rs_thresh : GVE_DEFAULT_TX_RS_THRESH;
+	if (check_tx_thresh_dqo(nb_desc, rs_thresh, free_thresh))
+		return -EINVAL;
+
 	/* Free memory if needed. */
 	if (dev->data->tx_queues[queue_id]) {
 		gve_tx_queue_release_dqo(dev, queue_id);
@@ -609,14 +624,6 @@ gve_tx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 		PMD_DRV_LOG(ERR, "Failed to allocate memory for tx queue structure");
 		return -ENOMEM;
 	}
-
-	/* need to check free_thresh here */
-	free_thresh = conf->tx_free_thresh ?
-			conf->tx_free_thresh : GVE_DEFAULT_TX_FREE_THRESH;
-	rs_thresh = conf->tx_rs_thresh ?
-			conf->tx_rs_thresh : GVE_DEFAULT_TX_RS_THRESH;
-	if (check_tx_thresh_dqo(nb_desc, rs_thresh, free_thresh))
-		return -EINVAL;
 
 	txq->nb_tx_desc = nb_desc;
 	txq->nb_complq_desc = nb_desc * DQO_TX_MULTIPLIER;
