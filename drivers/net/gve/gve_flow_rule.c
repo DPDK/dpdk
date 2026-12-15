@@ -35,39 +35,154 @@ gve_validate_flow_attr(const struct rte_flow_attr *attr,
 				"Priority levels are not supported");
 		return -EINVAL;
 	}
+	if (attr->group != 0) {
+		rte_flow_error_set(error, EINVAL,
+				   RTE_FLOW_ERROR_TYPE_ATTR_GROUP, attr,
+				   "Flow groups are not supported");
+		return -EINVAL;
+	}
+	if (attr->reserved != 0) {
+		rte_flow_error_set(error, EINVAL,
+				   RTE_FLOW_ERROR_TYPE_ATTR, attr,
+				   "Reserved flow attributes must be zero");
+		return -EINVAL;
+	}
 
 	return 0;
 }
 
-static void
-gve_parse_ipv4(const struct rte_flow_item *item,
-	       struct gve_flow_rule_params *rule)
+static bool
+gve_flow_mask_is_supported(const void *mask, const void *sup_mask, size_t size)
 {
-	if (item->spec) {
+	const uint8_t *m = mask;
+	const uint8_t *s = sup_mask;
+	size_t i;
+
+	for (i = 0; i < size; i++) {
+		if ((m[i] & ~s[i]) != 0)
+			return false;
+	}
+
+	return true;
+}
+
+static bool
+gve_flow_u16_mask_is_full(rte_be16_t val)
+{
+	return val == 0 || val == RTE_BE16(UINT16_MAX);
+}
+
+static bool
+gve_flow_u32_mask_is_full(uint32_t val)
+{
+	return val == 0 || val == UINT32_MAX;
+}
+
+static bool
+gve_flow_field_mask_is_full(const void *field, size_t size)
+{
+	const uint8_t *b = field;
+	uint8_t expected;
+	size_t i;
+
+	if (size == 0)
+		return true;
+
+	expected = b[0];
+	if (expected != 0 && expected != UINT8_MAX)
+		return false;
+
+	for (i = 1; i < size; i++) {
+		if (b[i] != expected)
+			return false;
+	}
+
+	return true;
+}
+
+static int
+gve_flow_validate_item_mask(const struct rte_flow_item *item,
+			    const void *sup_mask, size_t size,
+			    bool full_fields, struct rte_flow_error *error)
+{
+	if (item->mask == NULL)
+		return 0;
+
+	if (!gve_flow_mask_is_supported(item->mask, sup_mask, size)) {
+		rte_flow_error_set(error, EINVAL,
+				   RTE_FLOW_ERROR_TYPE_ITEM_MASK, item,
+				   "Unsupported fields set in item mask");
+		return -EINVAL;
+	}
+
+	if (!full_fields) {
+		rte_flow_error_set(error, EINVAL,
+				   RTE_FLOW_ERROR_TYPE_ITEM_MASK, item,
+				   "Partial field masks are not supported");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int
+gve_parse_ipv4(const struct rte_flow_item *item,
+	       struct gve_flow_rule_params *rule,
+	       struct rte_flow_error *error)
+{
+	if (item->spec != NULL) {
 		const struct rte_flow_item_ipv4 *spec = item->spec;
 		const struct rte_flow_item_ipv4 *mask =
-			item->mask ? item->mask : &rte_flow_item_ipv4_mask;
+			item->mask != NULL ? item->mask :
+					     &rte_flow_item_ipv4_mask;
+		bool full_fields = gve_flow_u32_mask_is_full(mask->hdr.src_addr) &&
+				   gve_flow_u32_mask_is_full(mask->hdr.dst_addr);
+		int err;
 
-		rule->key.src_ip[0] = spec->hdr.src_addr;
-		rule->key.dst_ip[0] = spec->hdr.dst_addr;
+		err = gve_flow_validate_item_mask(item,
+						  &rte_flow_item_ipv4_mask,
+						  sizeof(*mask), full_fields,
+						  error);
+		if (err != 0)
+			return err;
+
+		rule->key.src_ip[0] = spec->hdr.src_addr & mask->hdr.src_addr;
+		rule->key.dst_ip[0] = spec->hdr.dst_addr & mask->hdr.dst_addr;
 		rule->mask.src_ip[0] = mask->hdr.src_addr;
 		rule->mask.dst_ip[0] = mask->hdr.dst_addr;
 	}
+
+	return 0;
 }
 
-static void
+static int
 gve_parse_ipv6(const struct rte_flow_item *item,
-	       struct gve_flow_rule_params *rule)
+	       struct gve_flow_rule_params *rule,
+	       struct rte_flow_error *error)
 {
-	if (item->spec) {
+	if (item->spec != NULL) {
 		const struct rte_flow_item_ipv6 *spec = item->spec;
 		const struct rte_flow_item_ipv6 *mask =
-			item->mask ? item->mask : &rte_flow_item_ipv6_mask;
+			item->mask != NULL ? item->mask :
+					     &rte_flow_item_ipv6_mask;
 		const __be32 *src_ip = (const __be32 *)&spec->hdr.src_addr;
 		const __be32 *src_mask = (const __be32 *)&mask->hdr.src_addr;
 		const __be32 *dst_ip = (const __be32 *)&spec->hdr.dst_addr;
 		const __be32 *dst_mask = (const __be32 *)&mask->hdr.dst_addr;
+		bool full_fields =
+			gve_flow_field_mask_is_full(&mask->hdr.src_addr,
+						    sizeof(mask->hdr.src_addr)) &&
+			gve_flow_field_mask_is_full(&mask->hdr.dst_addr,
+						    sizeof(mask->hdr.dst_addr));
+		int err;
 		int i;
+
+		err = gve_flow_validate_item_mask(item,
+						  &rte_flow_item_ipv6_mask,
+						  sizeof(*mask), full_fields,
+						  error);
+		if (err != 0)
+			return err;
 
 		/*
 		 * The device expects IPv6 addresses as an array of 4 32-bit words
@@ -75,87 +190,158 @@ gve_parse_ipv6(const struct rte_flow_item *item,
 		 * at index 0). We must reverse the DPDK network byte order array.
 		 */
 		for (i = 0; i < 4; i++) {
-			rule->key.src_ip[3 - i] = src_ip[i];
-			rule->key.dst_ip[3 - i] = dst_ip[i];
+			rule->key.src_ip[3 - i] = src_ip[i] & src_mask[i];
+			rule->key.dst_ip[3 - i] = dst_ip[i] & dst_mask[i];
 			rule->mask.src_ip[3 - i] = src_mask[i];
 			rule->mask.dst_ip[3 - i] = dst_mask[i];
 		}
 	}
+
+	return 0;
 }
 
-static void
+static int
 gve_parse_udp(const struct rte_flow_item *item,
-	      struct gve_flow_rule_params *rule)
+	      struct gve_flow_rule_params *rule,
+	      struct rte_flow_error *error)
 {
-	if (item->spec) {
+	if (item->spec != NULL) {
 		const struct rte_flow_item_udp *spec = item->spec;
 		const struct rte_flow_item_udp *mask =
-			item->mask ? item->mask : &rte_flow_item_udp_mask;
+			item->mask != NULL ? item->mask :
+					     &rte_flow_item_udp_mask;
+		bool full_fields = gve_flow_u16_mask_is_full(mask->hdr.src_port) &&
+				   gve_flow_u16_mask_is_full(mask->hdr.dst_port);
+		int err;
 
-		rule->key.src_port = spec->hdr.src_port;
-		rule->key.dst_port = spec->hdr.dst_port;
+		err = gve_flow_validate_item_mask(item,
+						  &rte_flow_item_udp_mask,
+						  sizeof(*mask), full_fields,
+						  error);
+		if (err != 0)
+			return err;
+
+		rule->key.src_port = spec->hdr.src_port & mask->hdr.src_port;
+		rule->key.dst_port = spec->hdr.dst_port & mask->hdr.dst_port;
 		rule->mask.src_port = mask->hdr.src_port;
 		rule->mask.dst_port = mask->hdr.dst_port;
 	}
+
+	return 0;
 }
 
-static void
+static int
 gve_parse_tcp(const struct rte_flow_item *item,
-	      struct gve_flow_rule_params *rule)
+	      struct gve_flow_rule_params *rule,
+	      struct rte_flow_error *error)
 {
-	if (item->spec) {
+	if (item->spec != NULL) {
 		const struct rte_flow_item_tcp *spec = item->spec;
 		const struct rte_flow_item_tcp *mask =
-			item->mask ? item->mask : &rte_flow_item_tcp_mask;
+			item->mask != NULL ? item->mask :
+					     &rte_flow_item_tcp_mask;
+		bool full_fields = gve_flow_u16_mask_is_full(mask->hdr.src_port) &&
+				   gve_flow_u16_mask_is_full(mask->hdr.dst_port);
+		int err;
 
-		rule->key.src_port = spec->hdr.src_port;
-		rule->key.dst_port = spec->hdr.dst_port;
+		err = gve_flow_validate_item_mask(item,
+						  &rte_flow_item_tcp_mask,
+						  sizeof(*mask), full_fields,
+						  error);
+		if (err != 0)
+			return err;
+
+		rule->key.src_port = spec->hdr.src_port & mask->hdr.src_port;
+		rule->key.dst_port = spec->hdr.dst_port & mask->hdr.dst_port;
 		rule->mask.src_port = mask->hdr.src_port;
 		rule->mask.dst_port = mask->hdr.dst_port;
 	}
+
+	return 0;
 }
 
-static void
+static int
 gve_parse_sctp(const struct rte_flow_item *item,
-	       struct gve_flow_rule_params *rule)
+	       struct gve_flow_rule_params *rule,
+	       struct rte_flow_error *error)
 {
-	if (item->spec) {
+	if (item->spec != NULL) {
 		const struct rte_flow_item_sctp *spec = item->spec;
 		const struct rte_flow_item_sctp *mask =
-			item->mask ? item->mask : &rte_flow_item_sctp_mask;
+			item->mask != NULL ? item->mask :
+					     &rte_flow_item_sctp_mask;
+		bool full_fields = gve_flow_u16_mask_is_full(mask->hdr.src_port) &&
+				   gve_flow_u16_mask_is_full(mask->hdr.dst_port);
+		int err;
 
-		rule->key.src_port = spec->hdr.src_port;
-		rule->key.dst_port = spec->hdr.dst_port;
+		err = gve_flow_validate_item_mask(item,
+						  &rte_flow_item_sctp_mask,
+						  sizeof(*mask), full_fields,
+						  error);
+		if (err != 0)
+			return err;
+
+		rule->key.src_port = spec->hdr.src_port & mask->hdr.src_port;
+		rule->key.dst_port = spec->hdr.dst_port & mask->hdr.dst_port;
 		rule->mask.src_port = mask->hdr.src_port;
 		rule->mask.dst_port = mask->hdr.dst_port;
 	}
+
+	return 0;
 }
 
-static void
+static int
 gve_parse_esp(const struct rte_flow_item *item,
-	      struct gve_flow_rule_params *rule)
+	      struct gve_flow_rule_params *rule,
+	      struct rte_flow_error *error)
 {
-	if (item->spec) {
+	if (item->spec != NULL) {
 		const struct rte_flow_item_esp *spec = item->spec;
 		const struct rte_flow_item_esp *mask =
-			item->mask ? item->mask : &rte_flow_item_esp_mask;
+			item->mask != NULL ? item->mask :
+					     &rte_flow_item_esp_mask;
+		bool full_fields = gve_flow_u32_mask_is_full(mask->hdr.spi);
+		int err;
 
-		rule->key.spi = spec->hdr.spi;
+		err = gve_flow_validate_item_mask(item,
+						  &rte_flow_item_esp_mask,
+						  sizeof(*mask), full_fields,
+						  error);
+		if (err != 0)
+			return err;
+
+		rule->key.spi = spec->hdr.spi & mask->hdr.spi;
 		rule->mask.spi = mask->hdr.spi;
 	}
+
+	return 0;
 }
 
-static void
-gve_parse_ah(const struct rte_flow_item *item, struct gve_flow_rule_params *rule)
+static int
+gve_parse_ah(const struct rte_flow_item *item,
+	     struct gve_flow_rule_params *rule,
+	     struct rte_flow_error *error)
 {
-	if (item->spec) {
+	if (item->spec != NULL) {
 		const struct rte_flow_item_ah *spec = item->spec;
 		const struct rte_flow_item_ah *mask =
-			item->mask ? item->mask : &rte_flow_item_ah_mask;
+			item->mask != NULL ? item->mask :
+					     &rte_flow_item_ah_mask;
+		bool full_fields = gve_flow_u32_mask_is_full(mask->spi);
+		int err;
 
-		rule->key.spi = spec->spi;
+		err = gve_flow_validate_item_mask(item,
+						  &rte_flow_item_ah_mask,
+						  sizeof(*mask), full_fields,
+						  error);
+		if (err != 0)
+			return err;
+
+		rule->key.spi = spec->spi & mask->spi;
 		rule->mask.spi = mask->spi;
 	}
+
+	return 0;
 }
 
 static int
@@ -166,6 +352,7 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 	const struct rte_flow_item *item = pattern;
 	enum rte_flow_item_type l3_type = RTE_FLOW_ITEM_TYPE_VOID;
 	enum rte_flow_item_type l4_type = RTE_FLOW_ITEM_TYPE_VOID;
+	int err;
 
 	if (pattern == NULL) {
 		rte_flow_error_set(error, EINVAL,
@@ -175,7 +362,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 	}
 
 	for (; item->type != RTE_FLOW_ITEM_TYPE_END; item++) {
-		if (item->last) {
+		if (item->type == RTE_FLOW_ITEM_TYPE_VOID)
+			continue;
+		if (item->last != NULL) {
 			/* Last and range are not supported as match criteria. */
 			rte_flow_error_set(error, EINVAL,
 					   RTE_FLOW_ERROR_TYPE_ITEM,
@@ -183,9 +372,14 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 					   "No support for range");
 			return -EINVAL;
 		}
+		if (item->spec == NULL && item->mask != NULL) {
+			rte_flow_error_set(error, EINVAL,
+					   RTE_FLOW_ERROR_TYPE_ITEM,
+					   item,
+					   "Mask cannot be specified without spec");
+			return -EINVAL;
+		}
 		switch (item->type) {
-		case RTE_FLOW_ITEM_TYPE_VOID:
-			break;
 		case RTE_FLOW_ITEM_TYPE_IPV4:
 			if (l3_type != RTE_FLOW_ITEM_TYPE_VOID) {
 				rte_flow_error_set(error, EINVAL,
@@ -194,7 +388,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 						   "Multiple L3 items not supported");
 				return -EINVAL;
 			}
-			gve_parse_ipv4(item, rule);
+			err = gve_parse_ipv4(item, rule, error);
+			if (err != 0)
+				return err;
 			l3_type = item->type;
 			break;
 		case RTE_FLOW_ITEM_TYPE_IPV6:
@@ -205,7 +401,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 						   "Multiple L3 items not supported");
 				return -EINVAL;
 			}
-			gve_parse_ipv6(item, rule);
+			err = gve_parse_ipv6(item, rule, error);
+			if (err != 0)
+				return err;
 			l3_type = item->type;
 			break;
 		case RTE_FLOW_ITEM_TYPE_UDP:
@@ -216,7 +414,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 						   "Multiple L4 items not supported");
 				return -EINVAL;
 			}
-			gve_parse_udp(item, rule);
+			err = gve_parse_udp(item, rule, error);
+			if (err != 0)
+				return err;
 			l4_type = item->type;
 			break;
 		case RTE_FLOW_ITEM_TYPE_TCP:
@@ -227,7 +427,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 						   "Multiple L4 items not supported");
 				return -EINVAL;
 			}
-			gve_parse_tcp(item, rule);
+			err = gve_parse_tcp(item, rule, error);
+			if (err != 0)
+				return err;
 			l4_type = item->type;
 			break;
 		case RTE_FLOW_ITEM_TYPE_SCTP:
@@ -238,7 +440,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 						   "Multiple L4 items not supported");
 				return -EINVAL;
 			}
-			gve_parse_sctp(item, rule);
+			err = gve_parse_sctp(item, rule, error);
+			if (err != 0)
+				return err;
 			l4_type = item->type;
 			break;
 		case RTE_FLOW_ITEM_TYPE_ESP:
@@ -249,7 +453,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 						   "Multiple L4 items not supported");
 				return -EINVAL;
 			}
-			gve_parse_esp(item, rule);
+			err = gve_parse_esp(item, rule, error);
+			if (err != 0)
+				return err;
 			l4_type = item->type;
 			break;
 		case RTE_FLOW_ITEM_TYPE_AH:
@@ -260,7 +466,9 @@ gve_validate_and_parse_flow_pattern(const struct rte_flow_item pattern[],
 						   "Multiple L4 items not supported");
 				return -EINVAL;
 			}
-			gve_parse_ah(item, rule);
+			err = gve_parse_ah(item, rule, error);
+			if (err != 0)
+				return err;
 			l4_type = item->type;
 			break;
 		default:
