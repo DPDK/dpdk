@@ -130,6 +130,7 @@ Security Protocols
 
 - Flow steering operations are only supported in the primary process.
 - Only ingress flow rules are allowed.
+- Flow groups are not supported (must be 0).
 - Flow priorities are not supported (must be 0).
 - Masking is limited to full matches i.e. ``0x00...0`` or ``0xFF...F``.
 
