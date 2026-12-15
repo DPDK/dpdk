@@ -210,6 +210,15 @@ struct gve_rx_ctx {
 	bool drop_pkt;
 };
 
+static inline void
+gve_rx_ctx_clear(struct gve_rx_ctx *ctx)
+{
+	ctx->mbuf_head = NULL;
+	ctx->mbuf_tail = NULL;
+	ctx->total_frags = 0;
+	ctx->drop_pkt = false;
+}
+
 struct gve_rx_queue {
 	volatile struct gve_rx_desc *rx_desc_ring;
 	volatile union gve_rx_data_slot *rx_data_ring;
@@ -263,7 +272,7 @@ struct gve_rx_queue {
 	struct rte_mbuf **refill_bufs;
 
 	uint8_t is_gqi_qpl;
-	/* the port enabled RTE_ETH_RX_OFFLOAD_SCATTER (GQI) */
+	/* the port enabled RTE_ETH_RX_OFFLOAD_SCATTER */
 	bool scatter;
 	bool timestamp_enabled;
 };
@@ -464,6 +473,12 @@ static inline bool
 gve_rx_gqi_needs_scatter(uint16_t mtu, uint16_t rx_buf_len)
 {
 	return (uint32_t)mtu + RTE_ETHER_HDR_LEN + GVE_RX_PAD > rx_buf_len;
+}
+
+static inline bool
+gve_rx_dqo_needs_scatter(uint16_t mtu, uint16_t rx_buf_len)
+{
+	return (uint32_t)mtu + RTE_ETHER_HDR_LEN > rx_buf_len;
 }
 
 static inline bool
