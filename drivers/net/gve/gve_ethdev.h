@@ -350,7 +350,6 @@ struct gve_priv {
 	uint16_t default_tx_num_queues; /* default num tx queues to set up */
 	uint16_t default_rx_num_queues; /* default num rx queues to set up */
 	enum gve_queue_format queue_format; /* see enum gve_queue_format */
-	uint8_t enable_rsc;
 
 	uint16_t max_nb_txq;
 	uint16_t max_nb_rxq;
