@@ -156,8 +156,25 @@ gve_rx(struct gve_rx_queue *rxq, volatile struct gve_rx_desc *rxd, uint16_t rx_i
 		goto drop_frag;
 	}
 
-	if (is_first_frag)
+	if (unlikely(frag_size > rxq->rx_buf_len)) {
+		PMD_DRV_DP_LOG(ERR,
+			       "Rx fragment size (%u) exceeds buffer length (%u)",
+			       frag_size, rxq->rx_buf_len);
+		ctx->drop_pkt = true;
+		rxq->stats.errors++;
+		goto drop_frag;
+	}
+
+	if (is_first_frag) {
+		if (unlikely(frag_size < GVE_RX_PAD)) {
+			PMD_DRV_DP_LOG(ERR, "Rx fragment size (%u) smaller than padding (%u)",
+				       frag_size, GVE_RX_PAD);
+			ctx->drop_pkt = true;
+			rxq->stats.errors++;
+			goto drop_frag;
+		}
 		frag_size -= GVE_RX_PAD;
+	}
 
 	rxe = rxq->sw_ring[rx_id];
 	gve_rx_mbuf(rxq, rxe, frag_size, rx_id);
