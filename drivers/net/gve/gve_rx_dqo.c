@@ -168,6 +168,7 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 	uint16_t rx_id;
 	uint16_t nb_rx;
 	uint64_t bytes;
+	bool is_eop;
 
 	bytes = 0;
 	nb_rx = 0;
@@ -192,7 +193,6 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 
 		rte_io_rmb();
 
-		rxq->nb_rx_hold++;
 		rx_id++;
 		if (rx_id == rxq->nb_rx_desc) {
 			rx_id = 0;
@@ -200,19 +200,44 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 		}
 
 		rx_buf_id = rte_le_to_cpu_16(rx_desc->buf_id);
+		is_eop = rx_desc->end_of_packet != 0;
+		rxm = NULL;
+
 		if (unlikely(rx_buf_id >= rxq->nb_rx_desc)) {
-			PMD_DRV_DP_LOG(ERR, "Invalid buf_id %d", rx_buf_id);
-			continue;
+			PMD_DRV_DP_LOG(ERR, "Invalid rx_buf_id %u on queue %u",
+				       rx_buf_id, rxq->queue_id);
+			if (!rxq->ctx.drop_pkt) {
+				rxq->stats.errors++;
+				rxq->ctx.drop_pkt = true;
+			}
+		} else {
+			rxm = rxq->sw_ring[rx_buf_id];
+			if (unlikely(rxm == NULL)) {
+				PMD_DRV_DP_LOG(ERR,
+					       "Duplicate rx_buf_id %u on queue %u",
+					       rx_buf_id, rxq->queue_id);
+				if (!rxq->ctx.drop_pkt) {
+					rxq->stats.errors++;
+					rxq->ctx.drop_pkt = true;
+				}
+			} else {
+				rxq->sw_ring[rx_buf_id] = NULL;
+				gve_completed_buf_list_push(rxq, rx_buf_id);
+				rxq->nb_rx_hold++;
+			}
 		}
 
-		rxm = rxq->sw_ring[rx_buf_id];
-		gve_completed_buf_list_push(rxq, rx_buf_id);
-		rxq->sw_ring[rx_buf_id] = NULL;
-
-		/* Free buffer and report error. */
-		if (unlikely(rx_desc->rx_error)) {
+		if (!rxq->ctx.drop_pkt &&
+		    unlikely(rx_desc->rx_error != 0 || !is_eop)) {
 			rxq->stats.errors++;
-			rte_pktmbuf_free(rxm);
+			rxq->ctx.drop_pkt = true;
+		}
+
+		if (unlikely(rxq->ctx.drop_pkt)) {
+			if (rxm != NULL)
+				rte_pktmbuf_free(rxm);
+			if (is_eop)
+				gve_rx_ctx_clear(&rxq->ctx);
 			continue;
 		}
 
@@ -239,9 +264,8 @@ gve_rx_burst_dqo(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 		bytes += pkt_len;
 	}
 
+	rxq->rx_tail = rx_id;
 	if (nb_rx > 0) {
-		rxq->rx_tail = rx_id;
-
 		rxq->stats.packets += nb_rx;
 		rxq->stats.bytes += bytes;
 	}
@@ -261,6 +285,8 @@ gve_release_rxq_mbufs_dqo(struct gve_rx_queue *rxq)
 			rxq->sw_ring[i] = NULL;
 		}
 	}
+
+	gve_rx_ctx_clear(&rxq->ctx);
 
 	rxq->nb_avail = rxq->nb_rx_desc;
 }
@@ -316,6 +342,17 @@ gve_reset_rx_ring_state_dqo(struct gve_rx_queue *rxq)
 
 	rxq->rx_tail = 0;
 	rxq->cur_gen_bit = 1;
+	gve_rx_ctx_clear(&rxq->ctx);
+}
+
+static uint16_t
+gve_rx_buf_len_dqo(struct rte_mempool *pool)
+{
+	uint32_t mbuf_len =
+		rte_pktmbuf_data_room_size(pool) - RTE_PKTMBUF_HEADROOM;
+
+	return RTE_MIN((uint16_t)GVE_RX_MAX_BUF_SIZE_DQO,
+		       RTE_ALIGN_FLOOR(mbuf_len, GVE_RX_BUF_ALIGN_DQO));
 }
 
 int
@@ -328,8 +365,21 @@ gve_rx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 	const struct rte_memzone *mz;
 	struct gve_rx_queue *rxq;
 	uint16_t free_thresh;
-	uint32_t mbuf_len;
+	uint16_t rx_buf_len;
 	int err = 0;
+
+	/* Without Rx scatter support on DQO, each Rx buffer must fit the
+	 * configured port MTU. Larger frames delivered by the device are
+	 * dropped in the Rx datapath.
+	 */
+	rx_buf_len = gve_rx_buf_len_dqo(pool);
+	if (gve_rx_dqo_needs_scatter(dev->data->mtu, rx_buf_len)) {
+		PMD_DRV_LOG(ERR,
+			    "MTU %u needs at least %u byte Rx buffers (got %u)",
+			    dev->data->mtu, dev->data->mtu + RTE_ETHER_HDR_LEN,
+			    rx_buf_len);
+		return -EINVAL;
+	}
 
 	/* Free memory if needed */
 	if (dev->data->rx_queues[queue_id]) {
@@ -371,12 +421,7 @@ gve_rx_queue_setup_dqo(struct rte_eth_dev *dev, uint16_t queue_id,
 	rxq->mpool = pool;
 	rxq->hw = hw;
 	rxq->ntfy_addr = &hw->db_bar[rte_be_to_cpu_32(hw->irq_dbs[rxq->ntfy_id].id)];
-
-	mbuf_len =
-		rte_pktmbuf_data_room_size(rxq->mpool) - RTE_PKTMBUF_HEADROOM;
-	rxq->rx_buf_len =
-		RTE_MIN((uint16_t)GVE_RX_MAX_BUF_SIZE_DQO,
-			RTE_ALIGN_FLOOR(mbuf_len, GVE_RX_BUF_ALIGN_DQO));
+	rxq->rx_buf_len = rx_buf_len;
 
 	/* Allocate software ring */
 	rxq->sw_ring = rte_zmalloc_socket("gve rx sw ring",

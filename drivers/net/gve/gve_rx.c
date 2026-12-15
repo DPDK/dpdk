@@ -138,10 +138,10 @@ gve_rx(struct gve_rx_queue *rxq, volatile struct gve_rx_desc *rxd, uint16_t rx_i
 	bool is_first_frag = ctx->total_frags == 0;
 	struct rte_mbuf *rxe;
 
-	if (ctx->drop_pkt)
+	if (unlikely(ctx->drop_pkt))
 		goto drop_frag;
 
-	if (rxd->flags_seq & GVE_RXF_ERR) {
+	if (unlikely(rxd->flags_seq & GVE_RXF_ERR)) {
 		ctx->drop_pkt = true;
 		rxq->stats.errors++;
 		goto drop_frag;
@@ -150,7 +150,7 @@ gve_rx(struct gve_rx_queue *rxq, volatile struct gve_rx_desc *rxd, uint16_t rx_i
 	/* The device chains a frame larger than one Rx buffer whatever MTU
 	 * it was given, so drop it unless the application enabled scatter.
 	 */
-	if (is_first_frag && !is_last_frag && !rxq->scatter) {
+	if (unlikely(is_first_frag && !is_last_frag && !rxq->scatter)) {
 		ctx->drop_pkt = true;
 		rxq->stats.errors++;
 		goto drop_frag;
@@ -197,24 +197,17 @@ gve_rx(struct gve_rx_queue *rxq, volatile struct gve_rx_desc *rxd, uint16_t rx_i
 		}
 	}
 
-	goto finish_frag;
+	ctx->total_frags++;
+	return is_last_frag;
 
 drop_frag:
 	/* The refill puts a new mbuf in this slot, so free the old one. */
-	rte_pktmbuf_free(rxq->sw_ring[rx_id]);
-	rxq->sw_ring[rx_id] = NULL;
-finish_frag:
+	if (rxq->sw_ring[rx_id] != NULL) {
+		rte_pktmbuf_free_seg(rxq->sw_ring[rx_id]);
+		rxq->sw_ring[rx_id] = NULL;
+	}
 	ctx->total_frags++;
 	return is_last_frag;
-}
-
-static void
-gve_rx_ctx_clear(struct gve_rx_ctx *ctx)
-{
-	ctx->mbuf_head = NULL;
-	ctx->mbuf_tail = NULL;
-	ctx->drop_pkt = false;
-	ctx->total_frags = 0;
 }
 
 uint16_t
@@ -237,7 +230,7 @@ gve_rx_burst(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 		if (gve_rx(rxq, rxd, rx_id)) {
 			if (!ctx->drop_pkt)
 				rx_pkts[nb_rx++] = ctx->mbuf_head;
-			else
+			else if (ctx->mbuf_head != NULL)
 				rte_pktmbuf_free(ctx->mbuf_head);
 			rxq->nb_avail += ctx->total_frags;
 			gve_rx_ctx_clear(ctx);
@@ -288,6 +281,7 @@ gve_reset_rxq(struct gve_rx_queue *rxq)
 	rxq->next_avail = 0;
 	rxq->nb_avail = rxq->nb_rx_desc;
 	rxq->expected_seqno = 1;
+	gve_rx_ctx_clear(&rxq->ctx);
 }
 
 static inline void
@@ -411,6 +405,8 @@ gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
 
 	rxq->rx_buf_len = rx_buf_len;
 	rxq->scatter = !!(offloads & RTE_ETH_RX_OFFLOAD_SCATTER);
+	if (rxq->scatter)
+		dev->data->scattered_rx = 1;
 
 	/* Allocate software ring */
 	rxq->sw_ring = rte_zmalloc_socket("gve rx sw ring", sizeof(struct rte_mbuf *) * nb_desc,
