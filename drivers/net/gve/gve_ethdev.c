@@ -462,8 +462,9 @@ err_tx:
 	return ret;
 }
 
-/* GQI chains a frame larger than one Rx buffer into a multi-segment
- * mbuf. No Rx offload is per-queue here, so check the port offloads.
+/* A frame larger than one Rx buffer is chained into a multi-segment
+ * mbuf, which requires Rx scatter to be enabled. No Rx offload is
+ * per-queue here, so check the port offloads.
  */
 static int
 gve_rx_check_scatter(struct rte_eth_dev *dev, uint16_t mtu)
@@ -471,15 +472,22 @@ gve_rx_check_scatter(struct rte_eth_dev *dev, uint16_t mtu)
 	struct gve_priv *priv = dev->data->dev_private;
 	uint16_t i;
 
-	if (!gve_is_gqi(priv) ||
-	    (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER))
+	if (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER)
 		return 0;
 
 	for (i = 0; i < dev->data->nb_rx_queues; i++) {
 		struct gve_rx_queue *rxq = dev->data->rx_queues[i];
+		bool needs_scatter;
 
-		if (rxq != NULL && gve_rx_gqi_needs_scatter(mtu, rxq->rx_buf_len)) {
-			PMD_DRV_LOG(ERR, "MTU %u needs Rx scatter with %u byte Rx buffers",
+		if (rxq == NULL)
+			continue;
+
+		needs_scatter = gve_is_gqi(priv) ?
+			gve_rx_gqi_needs_scatter(mtu, rxq->rx_buf_len) :
+			gve_rx_dqo_needs_scatter(mtu, rxq->rx_buf_len);
+		if (needs_scatter) {
+			PMD_DRV_LOG(ERR,
+				    "MTU %u needs Rx scatter with %u byte Rx buffers",
 				    mtu, rxq->rx_buf_len);
 			return -EINVAL;
 		}
@@ -950,12 +958,9 @@ gve_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->max_mtu = priv->max_mtu;
 	dev_info->min_mtu = RTE_ETHER_MIN_MTU;
 
-	dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_RSS_HASH;
-	/* GQI receives a frame larger than one Rx buffer as a chain of
-	 * buffers (gve_rx_burst follows GVE_RXF_PKT_CONT).
-	 */
-	if (gve_is_gqi(priv))
-		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_SCATTER;
+	dev_info->rx_offload_capa =
+		RTE_ETH_RX_OFFLOAD_RSS_HASH |
+		RTE_ETH_RX_OFFLOAD_SCATTER;
 	if (priv->clk_read_type != GVE_DEV_CLK_UNSUPPORTED &&
 	    priv->nic_ts_report_mz != NULL)
 		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_TIMESTAMP;
