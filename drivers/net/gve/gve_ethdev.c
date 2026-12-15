@@ -255,9 +255,6 @@ gve_dev_configure(struct rte_eth_dev *dev)
 		priv->rss_config.alg = GVE_RSS_HASH_TOEPLITZ;
 	}
 
-	if (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO)
-		priv->enable_rsc = 1;
-
 	if (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) {
 		err = rte_mbuf_dyn_rx_timestamp_register(&priv->mbuf_timestamp_offset,
 							 &priv->mbuf_timestamp_mask);
@@ -968,8 +965,7 @@ gve_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 		dev_info->rx_offload_capa |=
 				RTE_ETH_RX_OFFLOAD_IPV4_CKSUM   |
 				RTE_ETH_RX_OFFLOAD_UDP_CKSUM	|
-				RTE_ETH_RX_OFFLOAD_TCP_CKSUM	|
-				RTE_ETH_RX_OFFLOAD_TCP_LRO;
+				RTE_ETH_RX_OFFLOAD_TCP_CKSUM;
 	}
 
 	dev_info->default_rxconf = (struct rte_eth_rxconf) {
