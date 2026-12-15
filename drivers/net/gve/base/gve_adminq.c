@@ -799,7 +799,6 @@ static int gve_adminq_create_rx_queue(struct gve_priv *priv, u32 queue_index)
 			cpu_to_be16(rxq->rx_buf_len);
 		cmd.create_rx_queue.rx_buff_ring_size =
 			cpu_to_be16(rxq->nb_rx_desc);
-		cmd.create_rx_queue.enable_rsc = !!(priv->enable_rsc);
 	}
 
 	return gve_adminq_issue_cmd(priv, &cmd);
