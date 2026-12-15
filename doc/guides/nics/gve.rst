@@ -68,6 +68,7 @@ Supported features of the GVE PMD are:
 - Multiple queues for Tx and Rx
 - TSO offload
 - Link state information
+- Rx multi-segments (Scattered Rx)
 - Tx multi-segments (Scatter Tx)
 - Tx UDP/TCP/SCTP Checksum
 - RSS hash configuration
@@ -79,6 +80,20 @@ Jumbo Frame is not supported in PMD for now.
 It'll be added in a future DPDK release.
 Also, only GQI_QPL queue format is in use on GCP
 since GQI_RDA hasn't been released in production.
+
+Scattered Rx
+^^^^^^^^^^^^
+
+The driver supports receiving a frame into multiple chained mbufs
+via the standard ``RTE_ETH_RX_OFFLOAD_SCATTER`` offload capability.
+
+**Limitations**
+
+- The device delivers frames up to its maximum MTU
+  (``max_mtu`` reported by ``rte_eth_dev_info_get()``),
+  regardless of the MTU configured on the port.
+  When ``RTE_ETH_RX_OFFLOAD_SCATTER`` is not enabled,
+  frames larger than a single Rx buffer are dropped.
 
 RSS
 ^^^

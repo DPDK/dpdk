@@ -63,6 +63,10 @@ New Features
   * Added Rx L4 checksum status reported by the kernel, and Rx IPv4 header
     checksum verification.
 
+* **Updated Google gve driver.**
+
+  Added scattered Rx support on DQO queues.
+
 * **Updated Huawei hinic3 ethernet driver.**
 
   * Added vport statistics, including CIR drop, and VF link
