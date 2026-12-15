@@ -22,30 +22,27 @@ int
 gve_init_rss_config(struct gve_rss_config *gve_rss_conf,
 		uint16_t key_size, uint16_t indir_size)
 {
-	int err;
+	memset(gve_rss_conf, 0, sizeof(*gve_rss_conf));
 
-	gve_rss_conf->alg = GVE_RSS_HASH_TOEPLITZ;
-
-	gve_rss_conf->key_size = key_size;
 	gve_rss_conf->key = rte_zmalloc("rss key",
 		key_size * sizeof(*gve_rss_conf->key),
 		RTE_CACHE_LINE_SIZE);
 	if (!gve_rss_conf->key)
 		return -ENOMEM;
 
-	gve_rss_conf->indir_size = indir_size;
 	gve_rss_conf->indir = rte_zmalloc("rss reta",
 		indir_size * sizeof(*gve_rss_conf->indir),
 		RTE_CACHE_LINE_SIZE);
 	if (!gve_rss_conf->indir) {
-		err = -ENOMEM;
-		goto err_with_key;
+		gve_free_rss_config(gve_rss_conf);
+		return -ENOMEM;
 	}
 
+	gve_rss_conf->alg = GVE_RSS_HASH_TOEPLITZ;
+	gve_rss_conf->key_size = key_size;
+	gve_rss_conf->indir_size = indir_size;
+
 	return 0;
-err_with_key:
-	rte_free(gve_rss_conf->key);
-	return err;
 }
 
 int
@@ -75,53 +72,17 @@ gve_free_rss_config(struct gve_rss_config *gve_rss_conf)
 	memset(gve_rss_conf, 0, sizeof(*gve_rss_conf));
 }
 
-int
-gve_update_priv_rss_config(struct gve_priv *priv, struct gve_rss_config *config)
+void
+gve_update_priv_rss_config(struct gve_priv *priv,
+			   struct gve_rss_config *new_config)
 {
-	struct gve_rss_config *priv_config = &priv->rss_config;
-	int key_bytes, indir_bytes;
+	if (new_config == NULL || new_config == &priv->rss_config)
+		return;
 
-	if (!config)
-		return -EINVAL;
-	if (config->key_size == 0 || !config->key)
-		return -EINVAL;
-	if (config->indir_size == 0 || !config->indir)
-		return -EINVAL;
-
-	priv_config->hash_types = config->hash_types;
-	priv_config->alg = config->alg;
-
-	priv_config->key_size = config->key_size;
-	key_bytes = priv_config->key_size * sizeof(*priv_config->key);
-	if (!priv_config->key)
-		priv_config->key = rte_zmalloc("priv rss key", key_bytes,
-			RTE_CACHE_LINE_SIZE);
-	else
-		priv_config->key = rte_realloc(priv_config->key, key_bytes,
-			RTE_CACHE_LINE_SIZE);
-	if (!priv_config->key)
-		return -ENOMEM;
-
-	priv_config->indir_size = config->indir_size;
-	indir_bytes = priv_config->indir_size * sizeof(*priv_config->indir);
-	if (!priv_config->indir)
-		priv_config->indir = rte_zmalloc("priv rss reta", indir_bytes,
-			RTE_CACHE_LINE_SIZE);
-	else
-		priv_config->indir = rte_realloc(priv_config->indir,
-			indir_bytes, RTE_CACHE_LINE_SIZE);
-
-	if (!priv_config->indir)
-		return -ENOMEM;
-
-	memcpy(priv_config->indir, config->indir,
-		config->indir_size * sizeof(*priv_config->indir));
-	memcpy(priv_config->key, config->key,
-		config->key_size * sizeof(*priv_config->key));
-
+	gve_free_rss_config(&priv->rss_config);
+	priv->rss_config = *new_config;
+	memset(new_config, 0, sizeof(*new_config));
 	priv->rss_cache_dirty = false;
-
-	return 0;
 }
 
 int
