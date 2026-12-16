@@ -954,6 +954,7 @@ static int nbl_chan_setup_chan_mgt(struct nbl_adapter *adapter,
 	return 0;
 
 state_bitmap_init_fail:
+	rte_free(mailbox);
 alloc_mailbox_fail:
 	rte_free(*chan_mgt_leonis);
 alloc_channel_mgt_leonis_fail:
