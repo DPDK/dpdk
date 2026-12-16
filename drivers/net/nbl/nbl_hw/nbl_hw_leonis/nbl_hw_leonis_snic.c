@@ -21,7 +21,6 @@ static inline void nbl_mbx_wr32(void *priv, u64 reg, u32 value)
 	struct nbl_hw_mgt *hw_mgt = (struct nbl_hw_mgt *)priv;
 
 	rte_write32(rte_cpu_to_le_32(value), ((hw_mgt)->mailbox_bar_hw_addr + (reg)));
-	rte_delay_us(NBL_DELAY_MIN_TIME_FOR_REGS);
 }
 
 static void nbl_hw_read_mbx_regs(struct nbl_hw_mgt *hw_mgt, u64 reg,
@@ -46,6 +45,10 @@ static void nbl_hw_write_mbx_regs(struct nbl_hw_mgt *hw_mgt, u64 reg,
 
 	for (i = 0; i < len / 4; i++)
 		nbl_mbx_wr32(hw_mgt, reg + i * sizeof(u32), *(u32 *)(data + i * sizeof(u32)));
+
+	/* Flush the table writes before waiting for the queue state change. */
+	nbl_mbx_rd32(hw_mgt, reg);
+	rte_delay_us(NBL_DELAY_MIN_TIME_FOR_REGS);
 }
 
 static void nbl_hw_update_tail_ptr(void *priv, u16 notify_qid, u16 tail_ptr)
@@ -135,6 +138,7 @@ static void nbl_hw_update_mailbox_queue_tail_ptr(void *priv, u16 tail_ptr, u8 tx
 
 	rte_wmb();
 	nbl_mbx_wr32(hw_mgt, NBL_MAILBOX_NOTIFY_ADDR, value);
+	rte_delay_us(NBL_DELAY_MIN_TIME_FOR_REGS);
 	rte_delay_us(NBL_NOTIFY_DELAY_MIN_TIME_FOR_REGS);
 }
 
