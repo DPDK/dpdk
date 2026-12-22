@@ -303,10 +303,8 @@ gve_release_rxq_mbufs(struct gve_rx_queue *rxq)
 }
 
 void
-gve_rx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+gve_rx_queue_release_internal(struct gve_rx_queue *q)
 {
-	struct gve_rx_queue *q = dev->data->rx_queues[qid];
-
 	if (!q)
 		return;
 
@@ -322,7 +320,21 @@ gve_rx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
 	rte_memzone_free(q->qres_mz);
 	q->qres = NULL;
 	rte_free(q);
+}
 
+void
+gve_rx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+{
+	struct gve_rx_queue *q = dev->data->rx_queues[qid];
+	struct gve_priv *priv = dev->data->dev_private;
+
+	if (!q)
+		return;
+
+	if (priv->rxq_configs)
+		priv->rxq_configs[qid].allocated = false;
+
+	gve_rx_queue_release_internal(q);
 	dev->data->rx_queues[qid] = NULL;
 }
 
@@ -337,11 +349,15 @@ gve_rx_buf_len_gqi(struct rte_mempool *pool)
 }
 
 int
-gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
-		uint16_t nb_desc, unsigned int socket_id,
-		const struct rte_eth_rxconf *conf, struct rte_mempool *pool)
+gve_rx_queue_setup_internal(struct rte_eth_dev *dev, uint16_t queue_id,
+			    uint16_t nb_desc, unsigned int socket_id,
+			    const struct rte_eth_rxconf *conf,
+			    struct rte_mempool *pool,
+			    struct gve_rx_queue **rxq_out)
 {
 	struct gve_priv *hw = dev->data->dev_private;
+	uint32_t gen = hw->reset_generation & 0x1;
+	char ring_name[RTE_MEMZONE_NAMESIZE];
 	const struct rte_memzone *mz;
 	struct gve_rx_queue *rxq;
 	uint16_t free_thresh;
@@ -366,12 +382,6 @@ gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
 		PMD_DRV_LOG(ERR, "MTU %u needs Rx scatter with %u byte Rx buffers",
 			    dev->data->mtu, rx_buf_len);
 		return -EINVAL;
-	}
-
-	/* Free memory if needed. */
-	if (dev->data->rx_queues[queue_id]) {
-		gve_rx_queue_release(dev, queue_id);
-		dev->data->rx_queues[queue_id] = NULL;
 	}
 
 	/* Allocate the RX queue data structure. */
@@ -417,7 +427,8 @@ gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
 		goto err_rxq;
 	}
 
-	mz = rte_eth_dma_zone_reserve(dev, "rx_ring", queue_id,
+	snprintf(ring_name, sizeof(ring_name), "rx_ring_g%u", gen);
+	mz = rte_eth_dma_zone_reserve(dev, ring_name, queue_id,
 				      nb_desc * sizeof(struct gve_rx_desc),
 				      PAGE_SIZE, socket_id);
 	if (mz == NULL) {
@@ -429,7 +440,8 @@ gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
 	rxq->rx_ring_phys_addr = mz->iova;
 	rxq->mz = mz;
 
-	mz = rte_eth_dma_zone_reserve(dev, "gve rx data ring", queue_id,
+	snprintf(ring_name, sizeof(ring_name), "rx_data_g%u", gen);
+	mz = rte_eth_dma_zone_reserve(dev, ring_name, queue_id,
 				      sizeof(union gve_rx_data_slot) * nb_desc,
 				      PAGE_SIZE, socket_id);
 	if (mz == NULL) {
@@ -453,7 +465,8 @@ gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
 		}
 	}
 
-	mz = rte_eth_dma_zone_reserve(dev, "rxq_res", queue_id,
+	snprintf(ring_name, sizeof(ring_name), "rxq_res_g%u", gen);
+	mz = rte_eth_dma_zone_reserve(dev, ring_name, queue_id,
 				      sizeof(struct gve_queue_resources),
 				      PAGE_SIZE, socket_id);
 	if (mz == NULL) {
@@ -466,9 +479,9 @@ gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
 
 	gve_reset_rxq(rxq);
 
-	dev->data->rx_queues[queue_id] = rxq;
-
+	*rxq_out = rxq;
 	return 0;
+
 err_qpl:
 	if (rxq->is_gqi_qpl) {
 		gve_teardown_queue_page_list(hw, rxq->qpl);
@@ -483,6 +496,39 @@ err_sw_ring:
 err_rxq:
 	rte_free(rxq);
 	return err;
+}
+
+int
+gve_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_id,
+		uint16_t nb_desc, unsigned int socket_id,
+		const struct rte_eth_rxconf *conf, struct rte_mempool *pool)
+{
+	struct gve_priv *hw = dev->data->dev_private;
+	struct gve_rx_queue *rxq;
+	int err;
+
+	/* Free memory if needed. */
+	if (dev->data->rx_queues[queue_id]) {
+		gve_rx_queue_release(dev, queue_id);
+		dev->data->rx_queues[queue_id] = NULL;
+	}
+
+	err = gve_rx_queue_setup_internal(dev, queue_id, nb_desc, socket_id,
+					  conf, pool, &rxq);
+	if (err != 0)
+		return err;
+
+	if (hw->rxq_configs) {
+		hw->rxq_configs[queue_id].nb_descriptors = nb_desc;
+		hw->rxq_configs[queue_id].socket_id = socket_id;
+		hw->rxq_configs[queue_id].conf = *conf;
+		hw->rxq_configs[queue_id].mb_pool = pool;
+		hw->rxq_configs[queue_id].allocated = true;
+	}
+
+	dev->data->rx_queues[queue_id] = rxq;
+
+	return 0;
 }
 
 static int
