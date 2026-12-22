@@ -680,11 +680,11 @@ gve_free_flow_rules(struct gve_priv *priv)
 }
 
 static struct rte_flow *
-gve_create_flow_rule(struct rte_eth_dev *dev,
-		     const struct rte_flow_attr *attr,
-		     const struct rte_flow_item pattern[],
-		     const struct rte_flow_action actions[],
-		     struct rte_flow_error *error)
+gve_create_flow_rule_locked(struct rte_eth_dev *dev,
+			    const struct rte_flow_attr *attr,
+			    const struct rte_flow_item pattern[],
+			    const struct rte_flow_action actions[],
+			    struct rte_flow_error *error)
 {
 	struct gve_process_private *process_priv = dev->process_private;
 	struct gve_priv *priv = dev->data->dev_private;
@@ -749,9 +749,37 @@ free_flow_and_unlock:
 	return NULL;
 }
 
+static struct rte_flow *
+gve_create_flow_rule(struct rte_eth_dev *dev,
+		     const struct rte_flow_attr *attr,
+		     const struct rte_flow_item pattern[],
+		     const struct rte_flow_action actions[],
+		     struct rte_flow_error *error)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	struct rte_flow *flow;
+	int err;
+
+	err = pthread_mutex_trylock(&priv->reset_lock);
+	if (err != 0) {
+		rte_flow_error_set(error, err,
+			RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
+			err == EBUSY ?
+				"Failed to create flow, device reset in progress." :
+				"Failed to create flow, could not acquire reset lock.");
+		return NULL;
+	}
+
+	flow = gve_create_flow_rule_locked(dev, attr, pattern, actions, error);
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return flow;
+}
+
 static int
-gve_destroy_flow_rule(struct rte_eth_dev *dev, struct rte_flow *flow_handle,
-		      struct rte_flow_error *error)
+gve_destroy_flow_rule_locked(struct rte_eth_dev *dev,
+			     struct rte_flow *flow_handle,
+			     struct rte_flow_error *error)
 {
 	struct gve_process_private *process_priv = dev->process_private;
 	struct gve_priv *priv = dev->data->dev_private;
@@ -821,7 +849,30 @@ unlock:
 }
 
 static int
-gve_flush_flow_rules(struct rte_eth_dev *dev, struct rte_flow_error *error)
+gve_destroy_flow_rule(struct rte_eth_dev *dev, struct rte_flow *flow_handle,
+		      struct rte_flow_error *error)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	int err;
+
+	err = pthread_mutex_trylock(&priv->reset_lock);
+	if (err != 0) {
+		rte_flow_error_set(error, err,
+			RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
+			err == EBUSY ?
+				"Failed to destroy flow, device reset in progress." :
+				"Failed to destroy flow, could not acquire reset lock.");
+		return -err;
+	}
+
+	err = gve_destroy_flow_rule_locked(dev, flow_handle, error);
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return err;
+}
+
+static int
+gve_flush_flow_rules_locked(struct rte_eth_dev *dev, struct rte_flow_error *error)
 {
 	struct gve_priv *priv = dev->data->dev_private;
 	int err;
@@ -861,6 +912,28 @@ disable_and_free:
 	gve_flow_free_bmp(priv);
 unlock:
 	pthread_mutex_unlock(&priv->flow_rule_lock);
+	return err;
+}
+
+static int
+gve_flush_flow_rules(struct rte_eth_dev *dev, struct rte_flow_error *error)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	int err;
+
+	err = pthread_mutex_trylock(&priv->reset_lock);
+	if (err != 0) {
+		rte_flow_error_set(error, err,
+			RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
+			err == EBUSY ?
+				"Failed to flush rules, device reset in progress." :
+				"Failed to flush rules, could not acquire reset lock.");
+		return -err;
+	}
+
+	err = gve_flush_flow_rules_locked(dev, error);
+	pthread_mutex_unlock(&priv->reset_lock);
+
 	return err;
 }
 
