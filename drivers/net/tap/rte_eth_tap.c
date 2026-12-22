@@ -908,7 +908,18 @@ tap_mp_req_start_rxtx(const struct rte_mp_msg *request, __rte_unused const void 
 		return -1;
 	}
 
+	/*
+	 * A secondary process only allocates process private data for TAP
+	 * ports; a TUN port attached here has none. The start request is
+	 * broadcast, so ignore it for those ports.
+	 */
 	process_private = dev->process_private;
+	if (process_private == NULL) {
+		TAP_LOG(DEBUG, "No process private data for %s",
+			request_param->port_name);
+		return 0;
+	}
+
 	TAP_LOG(DEBUG, "tap_attach q:%d", request_param->q_count);
 
 	for (int q = 0; q < request_param->q_count; q++)
