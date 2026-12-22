@@ -12,6 +12,7 @@
 #include "gve_rss.h"
 #include <ethdev_driver.h>
 #include <rte_cycles.h>
+#include <time.h>
 
 static void gve_start_dev_status_polling(struct rte_eth_dev *dev);
 static void gve_stop_dev_status_polling(struct rte_eth_dev *dev);
@@ -671,8 +672,6 @@ gve_dev_start_locked(struct rte_eth_dev *dev)
 		}
 	}
 
-	gve_start_dev_status_polling(dev);
-
 	return 0;
 }
 
@@ -690,6 +689,9 @@ gve_dev_start(struct rte_eth_dev *dev)
 	pthread_mutex_lock(&priv->reset_lock);
 	ret = gve_dev_start_locked(dev);
 	pthread_mutex_unlock(&priv->reset_lock);
+
+	if (ret == 0)
+		gve_start_dev_status_polling(dev);
 
 	return ret;
 }
@@ -799,9 +801,9 @@ gve_dev_stop(struct rte_eth_dev *dev)
 	}
 
 	/*
-	 * Block until all polling callbacks have concluded before tearing down
-	 * any device resources. Do so before trying to acquire the reset lock
-	 * because a polling callback could be invoking a reset which will
+	 * Block until the polling thread has exited before tearing down any
+	 * device resources. Do so before trying to acquire the reset lock
+	 * because the polling thread could be invoking a reset which will
 	 * itself try to acquire the lock.
 	 */
 	gve_stop_dev_status_polling(dev);
@@ -982,7 +984,7 @@ gve_dev_close(struct rte_eth_dev *dev)
 	}
 
 	/*
-	 * Ensure status polling is stopped even if dev_started was cleared
+	 * Ensure the polling thread is stopped even if dev_started was cleared
 	 * by a failed proactive reset recovery.
 	 */
 	gve_stop_dev_status_polling(dev);
@@ -1011,6 +1013,8 @@ gve_dev_close(struct rte_eth_dev *dev)
 	process_priv->ctrl_ops->free_ctrl_plane(priv);
 	gve_free_device_resources(priv);
 
+	pthread_cond_destroy(&process_priv->dev_status_cond);
+	pthread_mutex_destroy(&process_priv->dev_status_lock);
 	pthread_mutex_destroy(&priv->flow_rule_lock);
 	pthread_mutex_destroy(&priv->nic_ts_lock);
 	pthread_mutex_destroy(&priv->reset_lock);
@@ -1934,8 +1938,6 @@ gve_internal_recover_device(struct rte_eth_dev *dev)
 
 	rte_atomic_thread_fence(rte_memory_order_release);
 
-	gve_stop_dev_status_polling(dev);
-
 	/*
 	 * Release the control plane first so subsequent teardown does not
 	 * send AdminQ commands to a device that requested a reset.
@@ -2067,80 +2069,126 @@ gve_dev_fp_ops_ready(const struct rte_eth_dev *dev)
 	       rte_eth_fp_ops[port_id].txq.data == dev->data->tx_queues;
 }
 
-static void
+/*
+ * Sleep for one polling interval, or return false immediately if the poller
+ * has been asked to stop.
+ */
+static bool
+gve_dev_status_sleep(struct gve_process_private *process_priv)
+{
+	struct timespec deadline;
+	bool keep_running;
+
+	clock_gettime(CLOCK_MONOTONIC, &deadline);
+	deadline.tv_nsec += (long)GVE_DEV_POLL_INTERVAL_MS *
+		(NS_PER_S / MS_PER_S);
+	if (deadline.tv_nsec >= NS_PER_S) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= NS_PER_S;
+	}
+
+	pthread_mutex_lock(&process_priv->dev_status_lock);
+	while (process_priv->dev_status_poller_run) {
+		if (pthread_cond_timedwait(&process_priv->dev_status_cond,
+					   &process_priv->dev_status_lock,
+					   &deadline) != 0)
+			break;
+	}
+	keep_running = process_priv->dev_status_poller_run;
+	pthread_mutex_unlock(&process_priv->dev_status_lock);
+
+	return keep_running;
+}
+
+static uint32_t
 gve_check_device_status(void *arg)
 {
 	struct gve_process_private *process_priv;
 	struct rte_eth_dev *dev = arg;
-	struct gve_priv *priv = dev->data->dev_private;
+	struct gve_priv *priv;
 	int ret;
 
 	process_priv = dev->process_private;
+	priv = dev->data->dev_private;
 
-	gve_clean_zombie_queues(priv, false);
+	/*
+	 * Sleep before checking, not after, to match the prior alarm cadence;
+	 * gve_dev_fp_ops_ready() below ensures recovery waits until
+	 * rte_eth_dev_start() has installed the fast-path ops.
+	 */
+	while (gve_dev_status_sleep(process_priv)) {
+		gve_clean_zombie_queues(priv, false);
 
-	if (process_priv->ctrl_ops->check_device_needs_reset(priv)) {
+		if (!dev->data->dev_started ||
+		    !gve_dev_fp_ops_ready(dev) ||
+		    !process_priv->ctrl_ops->check_device_needs_reset(priv))
+			continue;
+
 		pthread_mutex_lock(&priv->reset_lock);
 
 		/*
 		 * Defend against TOCTOU by checking if the port is still
 		 * started and a reset is still needed after acquiring the lock.
 		 */
-		if (dev->data->dev_started &&
-		    gve_dev_fp_ops_ready(dev) &&
-		    process_priv->ctrl_ops->check_device_needs_reset(priv)) {
-			PMD_DRV_LOG(NOTICE,
-				    "Port %u: Device requested reset; starting recovery.",
-				    dev->data->port_id);
-
-			ret = gve_internal_recover_device(dev);
+		if (!dev->data->dev_started ||
+		    !gve_dev_fp_ops_ready(dev) ||
+		    !process_priv->ctrl_ops->check_device_needs_reset(priv)) {
 			pthread_mutex_unlock(&priv->reset_lock);
-
-			/*
-			 * Report the result with the reset lock released: the
-			 * application may use the control path again from here.
-			 */
-			rte_eth_dev_callback_process(dev, ret == 0 ?
-					RTE_ETH_EVENT_RECOVERY_SUCCESS :
-					RTE_ETH_EVENT_RECOVERY_FAILED, NULL);
-
-			/* A successful recovery re-armed the poller. */
-			if (ret == 0)
-				return;
-		} else {
-			pthread_mutex_unlock(&priv->reset_lock);
+			continue;
 		}
+
+		PMD_DRV_LOG(NOTICE,
+			    "Port %u: Device requested reset; starting recovery.",
+			    dev->data->port_id);
+
+		ret = gve_internal_recover_device(dev);
+		pthread_mutex_unlock(&priv->reset_lock);
+
+		/*
+		 * Report the result with the reset lock released: the
+		 * application may use the control path again from here.
+		 */
+		rte_eth_dev_callback_process(dev, ret == 0 ?
+				RTE_ETH_EVENT_RECOVERY_SUCCESS :
+				RTE_ETH_EVENT_RECOVERY_FAILED, NULL);
+
+		if (ret != 0)
+			break;
 	}
 
-	if (dev->data->dev_started) {
-		ret = rte_eal_alarm_set(GVE_DEV_POLL_INTERVAL_US,
-					gve_check_device_status, dev);
-		if (ret != 0)
-			PMD_DRV_LOG(ERR,
-				    "Port %u: Failed to re-arm alarm poller!",
-				    dev->data->port_id);
-	}
+	return 0;
 }
 
 static void
 gve_start_dev_status_polling(struct rte_eth_dev *dev)
 {
+	struct gve_process_private *process_priv = dev->process_private;
 	int ret;
 
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return;
 
-	ret = rte_eal_alarm_set(GVE_DEV_POLL_INTERVAL_US,
-				gve_check_device_status,
-				dev);
+	pthread_mutex_lock(&process_priv->dev_status_lock);
+	if (process_priv->dev_status_thread_started) {
+		pthread_mutex_unlock(&process_priv->dev_status_lock);
+		return;
+	}
 
+	process_priv->dev_status_poller_run = true;
+	ret = rte_thread_create_internal_control(&process_priv->dev_status_thread,
+						 "gve-status",
+						 gve_check_device_status, dev);
 	if (ret != 0) {
+		process_priv->dev_status_poller_run = false;
+		pthread_mutex_unlock(&process_priv->dev_status_lock);
 		PMD_DRV_LOG(ERR,
-			"Port %u: Failed to arm device reset polling alarm! Err=%d",
+			"Port %u: Failed to create device status thread! Err=%d",
 			dev->data->port_id, ret);
 	} else {
+		process_priv->dev_status_thread_started = true;
+		pthread_mutex_unlock(&process_priv->dev_status_lock);
 		PMD_DRV_LOG(INFO,
-			"Port %u: Armed device reset polling alarm.",
+			"Port %u: Started device status thread.",
 			dev->data->port_id);
 	}
 }
@@ -2148,8 +2196,23 @@ gve_start_dev_status_polling(struct rte_eth_dev *dev)
 static void
 gve_stop_dev_status_polling(struct rte_eth_dev *dev)
 {
-	/* Blocks until all in-progress callbacks have completed. */
-	rte_eal_alarm_cancel(gve_check_device_status, dev);
+	struct gve_process_private *process_priv = dev->process_private;
+	bool join = false;
+
+	pthread_mutex_lock(&process_priv->dev_status_lock);
+	if (process_priv->dev_status_thread_started) {
+		process_priv->dev_status_poller_run = false;
+		pthread_cond_signal(&process_priv->dev_status_cond);
+		join = true;
+	}
+	pthread_mutex_unlock(&process_priv->dev_status_lock);
+
+	if (join) {
+		rte_thread_join(process_priv->dev_status_thread, NULL);
+		pthread_mutex_lock(&process_priv->dev_status_lock);
+		process_priv->dev_status_thread_started = false;
+		pthread_mutex_unlock(&process_priv->dev_status_lock);
+	}
 }
 
 /*
@@ -2506,6 +2569,7 @@ gve_dev_init(struct rte_eth_dev *eth_dev)
 	struct rte_pci_device *pci_dev;
 	struct gve_registers *reg_bar;
 	pthread_mutexattr_t mutexattr;
+	pthread_condattr_t condattr;
 	rte_be32_t *db_bar;
 	int err;
 
@@ -2565,9 +2629,17 @@ gve_dev_init(struct rte_eth_dev *eth_dev)
 
 	pthread_mutexattr_destroy(&mutexattr);
 
+	pthread_mutex_init(&process_priv->dev_status_lock, NULL);
+	pthread_condattr_init(&condattr);
+	pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC);
+	pthread_cond_init(&process_priv->dev_status_cond, &condattr);
+	pthread_condattr_destroy(&condattr);
+
 	priv->mbuf_timestamp_offset = -1;
 	err = gve_init_priv(priv);
 	if (err) {
+		pthread_cond_destroy(&process_priv->dev_status_cond);
+		pthread_mutex_destroy(&process_priv->dev_status_lock);
 		pthread_mutex_destroy(&priv->flow_rule_lock);
 		pthread_mutex_destroy(&priv->nic_ts_lock);
 		pthread_mutex_destroy(&priv->reset_lock);
