@@ -11,6 +11,7 @@
 #include "rte_ether.h"
 #include "gve_rss.h"
 #include <ethdev_driver.h>
+#include <rte_cycles.h>
 
 static int gve_init_priv(struct gve_priv *priv, bool skip_describe_device);
 static void gve_start_dev_status_polling(struct rte_eth_dev *dev);
@@ -55,6 +56,92 @@ gve_free_txq(struct gve_priv *priv, struct gve_tx_queue *txq)
 		gve_tx_queue_release_internal(txq);
 	else
 		gve_tx_queue_release_internal_dqo(txq);
+}
+
+void
+gve_add_zombie_rx_queue(struct gve_priv *priv, struct gve_rx_queue *rxq)
+{
+	uint16_t queue_id;
+
+	if (!rxq)
+		return;
+
+	queue_id = rxq->queue_id;
+	if (queue_id >= priv->max_nb_rxq)
+		return;
+
+	if (priv->zombie_rx_queues[queue_id])
+		gve_free_rxq(priv, priv->zombie_rx_queues[queue_id]);
+
+	/*
+	 * The reset that retired this queue dropped its page list registration.
+	 * Mark it unregistered so teardown skips unregister_page_list() and
+	 * frees the QPL directly.
+	 */
+	if (rxq->qpl != NULL)
+		rxq->qpl->registered = false;
+
+	priv->zombie_rx_queues[queue_id] = rxq;
+
+	rxq->zombie_retire_time =
+		rte_get_timer_cycles() + (rte_get_timer_hz() * ZOMBIE_QUEUE_TTL_S);
+}
+
+void
+gve_add_zombie_tx_queue(struct gve_priv *priv, struct gve_tx_queue *txq)
+{
+	uint16_t queue_id;
+
+	if (!txq)
+		return;
+
+	queue_id = txq->queue_id;
+	if (queue_id >= priv->max_nb_txq)
+		return;
+
+	if (priv->zombie_tx_queues[queue_id])
+		gve_free_txq(priv, priv->zombie_tx_queues[queue_id]);
+
+	/*
+	 * The reset that retired this queue dropped its page list registration.
+	 * Mark it unregistered so teardown skips unregister_page_list() and
+	 * frees the QPL directly.
+	 */
+	if (txq->qpl != NULL)
+		txq->qpl->registered = false;
+
+	priv->zombie_tx_queues[queue_id] = txq;
+
+	txq->zombie_retire_time =
+		rte_get_timer_cycles() + (rte_get_timer_hz() * ZOMBIE_QUEUE_TTL_S);
+}
+
+void
+gve_clean_zombie_queues(struct gve_priv *priv, bool force)
+{
+	uint64_t now = rte_get_timer_cycles();
+	struct gve_rx_queue *rxq;
+	struct gve_tx_queue *txq;
+	int i;
+
+	if (!priv || !priv->zombie_rx_queues || !priv->zombie_tx_queues)
+		return;
+
+	for (i = 0; i < priv->max_nb_rxq; i++) {
+		rxq = priv->zombie_rx_queues[i];
+		if (rxq && (rxq->zombie_retire_time <= now || force)) {
+			gve_free_rxq(priv, rxq);
+			priv->zombie_rx_queues[i] = NULL;
+		}
+	}
+
+	for (i = 0; i < priv->max_nb_txq; i++) {
+		txq = priv->zombie_tx_queues[i];
+		if (txq && (txq->zombie_retire_time <= now || force)) {
+			gve_free_txq(priv, txq);
+			priv->zombie_tx_queues[i] = NULL;
+		}
+	}
 }
 
 static int
@@ -211,6 +298,7 @@ gve_setup_queue_page_list(struct gve_priv *priv, uint16_t queue_id, bool is_rx,
 		goto cleanup_qpl;
 	}
 	priv->num_registered_pages += qpl->num_entries;
+	qpl->registered = true;
 	return qpl;
 
 cleanup_qpl:
@@ -225,13 +313,15 @@ gve_teardown_queue_page_list(struct gve_priv *priv,
 	struct gve_process_private *process_priv;
 	int err;
 
-	process_priv = rte_eth_devices[priv->port_id].process_private;
-	err = process_priv->ctrl_ops->unregister_page_list(priv, qpl->id);
-	if (err) {
-		PMD_DRV_LOG(CRIT, "Unable to unregister qpl %d!", qpl->id);
-		return err;
+	if (qpl->registered) {
+		process_priv = rte_eth_devices[priv->port_id].process_private;
+		err = process_priv->ctrl_ops->unregister_page_list(priv, qpl->id);
+		if (err) {
+			PMD_DRV_LOG(CRIT, "Unable to unregister qpl %d!", qpl->id);
+			return err;
+		}
+		priv->num_registered_pages -= qpl->num_entries;
 	}
-	priv->num_registered_pages -= qpl->num_entries;
 	gve_free_queue_page_list(qpl);
 	return 0;
 }
@@ -851,6 +941,12 @@ gve_dev_close(struct rte_eth_dev *dev)
 		gve_teardown_flow_subsystem(priv);
 
 	gve_free_queues(dev);
+	gve_clean_zombie_queues(priv, true);
+	free(priv->zombie_rx_queues);
+	free(priv->zombie_tx_queues);
+	priv->zombie_rx_queues = NULL;
+	priv->zombie_tx_queues = NULL;
+
 	gve_teardown_device_resources(priv);
 	process_priv->ctrl_ops->free_ctrl_plane(priv);
 
@@ -1855,7 +1951,12 @@ gve_init_priv(struct gve_priv *priv, bool skip_describe_device)
 				   sizeof(struct gve_rxq_config));
 	priv->txq_configs = calloc(priv->max_nb_txq,
 				   sizeof(struct gve_txq_config));
-	if (!priv->rxq_configs || !priv->txq_configs) {
+	priv->zombie_rx_queues = calloc(priv->max_nb_rxq,
+					sizeof(struct gve_rx_queue *));
+	priv->zombie_tx_queues = calloc(priv->max_nb_txq,
+					sizeof(struct gve_tx_queue *));
+	if (!priv->rxq_configs || !priv->txq_configs ||
+	    !priv->zombie_rx_queues || !priv->zombie_tx_queues) {
 		err = -ENOMEM;
 		goto free_queue_configs;
 	}
@@ -1881,6 +1982,10 @@ free_flow_subsystem:
 		gve_teardown_flow_subsystem(priv);
 free_queue_configs:
 	if (!skip_describe_device) {
+		free(priv->zombie_tx_queues);
+		priv->zombie_tx_queues = NULL;
+		free(priv->zombie_rx_queues);
+		priv->zombie_rx_queues = NULL;
 		free(priv->txq_configs);
 		priv->txq_configs = NULL;
 		free(priv->rxq_configs);
