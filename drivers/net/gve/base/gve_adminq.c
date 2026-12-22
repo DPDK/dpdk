@@ -239,12 +239,15 @@ gve_process_device_options(struct gve_priv *priv,
 
 int gve_adminq_alloc(struct gve_priv *priv)
 {
-	pthread_mutexattr_t mutexattr;
 	uint8_t pci_rev_id;
 
+	pthread_mutex_lock(&priv->adminq_lock);
+
 	priv->adminq = gve_alloc_dma_mem(&priv->adminq_dma_mem, PAGE_SIZE);
-	if (unlikely(!priv->adminq))
+	if (unlikely(!priv->adminq)) {
+		pthread_mutex_unlock(&priv->adminq_lock);
 		return -ENOMEM;
+	}
 
 	priv->adminq_mask = (PAGE_SIZE / sizeof(union gve_adminq_command)) - 1;
 	priv->adminq_prod_cnt = 0;
@@ -267,11 +270,6 @@ int gve_adminq_alloc(struct gve_priv *priv)
 
 	priv->adminq_report_nic_timestamp_cnt = 0;
 
-	pthread_mutexattr_init(&mutexattr);
-	pthread_mutexattr_setpshared(&mutexattr, PTHREAD_PROCESS_SHARED);
-	pthread_mutex_init(&priv->adminq_lock, &mutexattr);
-	pthread_mutexattr_destroy(&mutexattr);
-
 	/* Setup Admin queue with the device */
 	rte_pci_read_config(priv->pci_dev, &pci_rev_id, sizeof(pci_rev_id),
 			    RTE_PCI_REVISION_ID);
@@ -290,6 +288,7 @@ int gve_adminq_alloc(struct gve_priv *priv)
 	}
 
 	gve_set_admin_queue_ok(priv);
+	pthread_mutex_unlock(&priv->adminq_lock);
 	return 0;
 }
 
@@ -331,12 +330,14 @@ void gve_adminq_release(struct gve_priv *priv)
 
 void gve_adminq_free(struct gve_priv *priv)
 {
-	if (!gve_get_admin_queue_ok(priv))
-		return;
-	gve_adminq_release(priv);
-	gve_free_dma_mem(&priv->adminq_dma_mem);
-	pthread_mutex_destroy(&priv->adminq_lock);
-	gve_clear_admin_queue_ok(priv);
+	pthread_mutex_lock(&priv->adminq_lock);
+	if (priv->adminq != NULL) {
+		gve_adminq_release(priv);
+		gve_free_dma_mem(&priv->adminq_dma_mem);
+		priv->adminq = NULL;
+		gve_clear_admin_queue_ok(priv);
+	}
+	pthread_mutex_unlock(&priv->adminq_lock);
 }
 
 static void gve_adminq_kick_cmd(struct gve_priv *priv, u32 prod_cnt)
@@ -549,6 +550,11 @@ static int gve_adminq_execute_cmd(struct gve_priv *priv,
 	int err;
 
 	pthread_mutex_lock(&priv->adminq_lock);
+	if (unlikely(priv->adminq == NULL)) {
+		err = -ENODEV;
+		goto unlock_and_return;
+	}
+
 	tail = ioread32be(&priv->reg_bar0->adminq_event_counter);
 	head = priv->adminq_prod_cnt;
 	if (tail != head) {
@@ -750,6 +756,10 @@ int gve_adminq_create_tx_queues(struct gve_priv *priv, u32 num_queues)
 	u32 i;
 
 	pthread_mutex_lock(&priv->adminq_lock);
+	if (unlikely(priv->adminq == NULL)) {
+		err = -ENODEV;
+		goto unlock_and_return;
+	}
 
 	for (i = 0; i < num_queues; i++) {
 		err = gve_adminq_create_tx_queue(priv, i);
@@ -809,6 +819,10 @@ int gve_adminq_create_rx_queues(struct gve_priv *priv, u32 num_queues)
 	u32 i;
 
 	pthread_mutex_lock(&priv->adminq_lock);
+	if (unlikely(priv->adminq == NULL)) {
+		err = -ENODEV;
+		goto unlock_and_return;
+	}
 
 	for (i = 0; i < num_queues; i++) {
 		err = gve_adminq_create_rx_queue(priv, i);
@@ -847,6 +861,10 @@ int gve_adminq_destroy_tx_queues(struct gve_priv *priv, u32 num_queues)
 	u32 i;
 
 	pthread_mutex_lock(&priv->adminq_lock);
+	if (unlikely(priv->adminq == NULL)) {
+		err = -ENODEV;
+		goto unlock_and_return;
+	}
 
 	for (i = 0; i < num_queues; i++) {
 		err = gve_adminq_destroy_tx_queue(priv, i);
@@ -885,6 +903,10 @@ int gve_adminq_destroy_rx_queues(struct gve_priv *priv, u32 num_queues)
 	u32 i;
 
 	pthread_mutex_lock(&priv->adminq_lock);
+	if (unlikely(priv->adminq == NULL)) {
+		err = -ENODEV;
+		goto unlock_and_return;
+	}
 
 	for (i = 0; i < num_queues; i++) {
 		err = gve_adminq_destroy_rx_queue(priv, i);
