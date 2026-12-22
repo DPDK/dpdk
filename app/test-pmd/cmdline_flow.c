@@ -13961,17 +13961,19 @@ cmd_set_raw_parsed_sample(const struct buffer *in)
 						ACTION_SAMPLE_ACTIONS_NUM;
 
 	RTE_ASSERT(in->command == SET_SAMPLE_ACTIONS);
+
+	/* actions_n includes the terminating END action. */
+	if (n > ACTION_SAMPLE_ACTIONS_NUM) {
+		fprintf(stderr, "Error - too many sample actions\n");
+		return;
+	}
+
 	data = (struct rte_flow_action *)&raw_sample_confs[idx].data;
 	memset(data, 0x00, max_size);
 	for (; i <= n - 1; i++) {
 		action = in->args.vc.actions + i;
 		if (action->type == RTE_FLOW_ACTION_TYPE_END)
 			break;
-		/* Reserve the last slot for the terminating END action. */
-		if (i >= ACTION_SAMPLE_ACTIONS_NUM - 1) {
-			fprintf(stderr, "Error - too many sample actions\n");
-			return;
-		}
 		switch (action->type) {
 		case RTE_FLOW_ACTION_TYPE_MARK:
 			size = sizeof(struct rte_flow_action_mark);
@@ -14057,6 +14059,8 @@ cmd_set_raw_parsed_sample(const struct buffer *in)
 			action->conf = &sample_represented_port[idx];
 			break;
 		default:
+			/* Do not leave a partially built profile behind. */
+			memset(raw_sample_confs[idx].data, 0x00, max_size);
 			fprintf(stderr, "Error - Not supported action\n");
 			return;
 		}
