@@ -191,6 +191,7 @@ rte_eth_dev_attach_secondary(const char *name)
 			name);
 	} else {
 		eth_dev = eth_dev_get(i);
+		eth_dev_set_dummy_fops(eth_dev);
 		RTE_ASSERT(eth_dev->data->port_id == i);
 	}
 
