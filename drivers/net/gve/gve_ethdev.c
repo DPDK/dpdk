@@ -984,6 +984,7 @@ gve_dev_close(struct rte_eth_dev *dev)
 	pthread_mutex_destroy(&priv->flow_rule_lock);
 	pthread_mutex_destroy(&priv->nic_ts_lock);
 	pthread_mutex_destroy(&priv->reset_lock);
+	pthread_mutex_destroy(&priv->adminq_lock);
 
 	free(priv->rxq_configs);
 	priv->rxq_configs = NULL;
@@ -2172,6 +2173,7 @@ gve_dev_init(struct rte_eth_dev *eth_dev)
 	pthread_mutex_init(&priv->flow_rule_lock, &mutexattr);
 	pthread_mutex_init(&priv->nic_ts_lock, &mutexattr);
 	pthread_mutex_init(&priv->reset_lock, &mutexattr);
+	pthread_mutex_init(&priv->adminq_lock, &mutexattr);
 
 	pthread_mutexattr_destroy(&mutexattr);
 
@@ -2181,6 +2183,7 @@ gve_dev_init(struct rte_eth_dev *eth_dev)
 		pthread_mutex_destroy(&priv->flow_rule_lock);
 		pthread_mutex_destroy(&priv->nic_ts_lock);
 		pthread_mutex_destroy(&priv->reset_lock);
+		pthread_mutex_destroy(&priv->adminq_lock);
 		goto free_process_priv;
 	}
 
