@@ -820,6 +820,9 @@ gve_tx_queue_stop(struct rte_eth_dev *dev, uint16_t tx_queue_id)
 		return -EINVAL;
 
 	txq = dev->data->tx_queues[tx_queue_id];
+	if (txq == NULL)
+		return 0;
+
 	gve_release_txq_mbufs(txq);
 	gve_reset_txq(txq);
 
@@ -839,9 +842,12 @@ gve_stop_tx_queues(struct rte_eth_dev *dev)
 	if (!gve_is_gqi(hw))
 		return gve_stop_tx_queues_dqo(dev);
 
-	err = process_priv->ctrl_ops->destroy_tx_queues(hw, dev->data->nb_tx_queues);
-	if (err != 0)
-		PMD_DRV_LOG(WARNING, "failed to destroy txqs");
+	if (gve_get_admin_queue_ok(hw)) {
+		err = process_priv->ctrl_ops->destroy_tx_queues(hw,
+								dev->data->nb_tx_queues);
+		if (err != 0)
+			PMD_DRV_LOG(WARNING, "failed to destroy txqs");
+	}
 
 	for (i = 0; i < dev->data->nb_tx_queues; i++)
 		if (gve_tx_queue_stop(dev, i) != 0)

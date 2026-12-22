@@ -171,38 +171,95 @@ require the DQO queue format.
 Device Reset
 ^^^^^^^^^^^^
 
-The driver allows an application to reset the gVNIC device.
-This function will tear down and reinitialize the device's resources,
-including queues and administrative queues.
+The driver supports proactive error recovery
+(``RTE_ETH_ERROR_HANDLE_MODE_PROACTIVE``)
+for device-initiated resets;
+application-initiated resets via ``rte_eth_dev_reset()`` are also supported.
 
-It is the application's responsibility to reinitialize
-and restart the device after resetting it.
+While a port is started, the driver periodically polls the device status
+register to detect when the device requests a reset.
+When a device-initiated reset is triggered, the driver automatically recovers
+the port without requiring the application to reconfigure or restart it:
 
-In addition, the driver supports device-requested resets,
-which are triggered when the device encounters an unrecoverable error.
-The driver detects this via a device status register
-and raises an ``RTE_ETH_EVENT_INTR_RESET`` event.
+- Emits ``RTE_ETH_EVENT_ERR_RECOVERING`` and redirects Rx/Tx burst functions
+  to dummy handlers so concurrent datapath threads of the primary process
+  can continue polling safely.
+- Tears down and re-initializes the control plane,
+  re-registers device resources,
+  and recreates Rx and Tx queues from their saved configurations.
+- Restarts the device,
+  restores the active Rx/Tx burst functions,
+  and emits ``RTE_ETH_EVENT_RECOVERY_SUCCESS``
+  (or ``RTE_ETH_EVENT_RECOVERY_FAILED`` if recovery fails).
 
-The application must register a callback to handle this event.
-The callback should handle the reset process (reset, reconfigure, restart).
+The MTU, the RSS hash key, hash types and redirection table,
+the Rx and Tx queue settings, and the statistics counters
+are retained across a recovery.
+Flow rules are not retained:
+the device loses them when it resets,
+and every flow rule handle held by the application
+is invalid after ``RTE_ETH_EVENT_RECOVERY_SUCCESS``.
+The application must discard those handles and create its flow rules again.
+
+The replacement queues are set up before the old ones are freed,
+and the old ones are kept for a few seconds
+in case a datapath thread is still using them.
+For that time, the mempool of each Rx queue must be able to supply
+a second full ring of mbufs.
+If it cannot, the recovery fails with ``RTE_ETH_EVENT_RECOVERY_FAILED``.
+
+Recovery is only coordinated within the primary process.
+The Rx/Tx burst functions of secondary processes are not redirected,
+so secondary processes must not poll the port while a recovery is in progress.
+
+Applications do not need to call ``rte_eth_dev_reset()`` in response to a
+device-requested reset.
+As with any driver that uses proactive error recovery,
+the application must not call control path functions on the port
+between ``RTE_ETH_EVENT_ERR_RECOVERING`` and the event that reports the result.
+RSS and flow rule operations attempted in that window fail with ``EBUSY``.
+The application should register a callback for the recovery events:
 
 .. code-block:: c
 
    static int
-   dev_rst_req_callback(uint16_t port_id, enum rte_eth_event_type type,
-                        void *param, void *ret_param)
+   dev_recovery_callback(uint16_t port_id, enum rte_eth_event_type type,
+                         void *param, void *ret_param)
    {
        RTE_SET_USED(param);
        RTE_SET_USED(ret_param);
 
-       if (type == RTE_ETH_EVENT_INTR_RESET) {
-           printf("Device requested reset on port %u\n", port_id);
-           rte_eth_dev_reset(port_id);
-           /* Reconfigure and restart port ... */
+       switch (type) {
+       case RTE_ETH_EVENT_ERR_RECOVERING:
+           printf("Port %u: entering recovery\n", port_id);
+           break;
+       case RTE_ETH_EVENT_RECOVERY_SUCCESS:
+           printf("Port %u: recovery succeeded\n", port_id);
+           break;
+       case RTE_ETH_EVENT_RECOVERY_FAILED:
+           printf("Port %u: recovery failed\n", port_id);
+           break;
+       default:
+           break;
        }
        return 0;
    }
 
-   /* Register this callback in the main execution flow */
-   rte_eth_dev_callback_register(port_id, RTE_ETH_EVENT_INTR_RESET,
-                     dev_rst_req_callback, NULL);
+   /* Register the callback in the main execution flow */
+   rte_eth_dev_callback_register(port_id, RTE_ETH_EVENT_ERR_RECOVERING,
+                                 dev_recovery_callback, NULL);
+   rte_eth_dev_callback_register(port_id, RTE_ETH_EVENT_RECOVERY_SUCCESS,
+                                 dev_recovery_callback, NULL);
+   rte_eth_dev_callback_register(port_id, RTE_ETH_EVENT_RECOVERY_FAILED,
+                                 dev_recovery_callback, NULL);
+
+If recovery fails, the port is left stopped
+and its Rx/Tx burst functions remain dummy handlers.
+The application should close the port;
+it may instead reset it with ``rte_eth_dev_reset()``
+and then reconfigure and restart it.
+
+Applications may still initiate an explicit reset via ``rte_eth_dev_reset()``,
+which stops the port, frees existing queues, and re-initializes the device
+control plane in the stopped state;
+the application must then reconfigure and restart the port.

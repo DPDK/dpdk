@@ -661,14 +661,16 @@ gve_free_flow_rules(struct gve_priv *priv)
 	process_priv = rte_eth_devices[priv->port_id].process_private;
 
 	if (!TAILQ_EMPTY(&priv->active_flows)) {
-		err = process_priv->ctrl_ops->reset_flow_rules(priv);
-		if (err) {
-			PMD_DRV_LOG(ERR,
-				"Failed to reset flow rules, internal device err=%d",
-				err);
+		if (gve_get_admin_queue_ok(priv)) {
+			err = process_priv->ctrl_ops->reset_flow_rules(priv);
+			if (err) {
+				PMD_DRV_LOG(ERR,
+					"Failed to reset flow rules, internal device err=%d",
+					err);
+			}
 		}
 
-		/* Free flows even if AQ fails to avoid leaking memory. */
+		/* Free flows even if AQ is down or fails to avoid leaking memory. */
 		while (!TAILQ_EMPTY(&priv->active_flows)) {
 			flow = TAILQ_FIRST(&priv->active_flows);
 			TAILQ_REMOVE(&priv->active_flows, flow, list_handle);
@@ -784,6 +786,7 @@ gve_destroy_flow_rule_locked(struct rte_eth_dev *dev,
 	struct gve_process_private *process_priv = dev->process_private;
 	struct gve_priv *priv = dev->data->dev_private;
 	struct gve_flow *flow;
+	struct gve_flow *iter;
 	bool flow_rule_active;
 	int err;
 
@@ -803,6 +806,24 @@ gve_destroy_flow_rule_locked(struct rte_eth_dev *dev,
 		rte_flow_error_set(error, EINVAL,
 			RTE_FLOW_ERROR_TYPE_HANDLE, NULL,
 			"Failed to destroy flow, invalid flow provided.");
+		err = -EINVAL;
+		goto unlock;
+	}
+
+	/*
+	 * Validate that the handle is on the active list before reading from
+	 * it. Applications must still discard handles after
+	 * RTE_ETH_EVENT_RECOVERY_SUCCESS since reused addresses cannot be
+	 * distinguished.
+	 */
+	TAILQ_FOREACH(iter, &priv->active_flows, list_handle) {
+		if (iter == flow)
+			break;
+	}
+	if (iter == NULL) {
+		rte_flow_error_set(error, EINVAL,
+			RTE_FLOW_ERROR_TYPE_HANDLE, NULL,
+			"Failed to destroy flow, flow rule does not exist.");
 		err = -EINVAL;
 		goto unlock;
 	}
