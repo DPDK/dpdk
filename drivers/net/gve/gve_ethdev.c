@@ -13,7 +13,6 @@
 #include <ethdev_driver.h>
 #include <rte_cycles.h>
 
-static int gve_init_priv(struct gve_priv *priv, bool skip_describe_device);
 static void gve_start_dev_status_polling(struct rte_eth_dev *dev);
 static void gve_stop_dev_status_polling(struct rte_eth_dev *dev);
 
@@ -313,14 +312,16 @@ gve_teardown_queue_page_list(struct gve_priv *priv,
 	struct gve_process_private *process_priv;
 	int err;
 
-	if (qpl->registered) {
+	if (qpl->registered && gve_get_admin_queue_ok(priv)) {
 		process_priv = rte_eth_devices[priv->port_id].process_private;
 		err = process_priv->ctrl_ops->unregister_page_list(priv, qpl->id);
 		if (err) {
+			/* The device may still be using these pages. */
 			PMD_DRV_LOG(CRIT, "Unable to unregister qpl %d!", qpl->id);
 			return err;
 		}
-		priv->num_registered_pages -= qpl->num_entries;
+		if (priv->num_registered_pages >= qpl->num_entries)
+			priv->num_registered_pages -= qpl->num_entries;
 	}
 	gve_free_queue_page_list(qpl);
 	return 0;
@@ -649,13 +650,16 @@ gve_dev_start_locked(struct rte_eth_dev *dev)
 
 	/* No stats available yet for Dqo. */
 	if (gve_is_gqi(priv)) {
-		ret = gve_alloc_stats_report(priv,
-				dev->data->nb_tx_queues,
-				dev->data->nb_rx_queues);
-		if (ret != 0) {
-			PMD_DRV_LOG(ERR,
-				"Failed to allocate region for stats reporting.");
-			return ret;
+		/* The region is kept across a proactive recovery. */
+		if (priv->stats_report_mem == NULL) {
+			ret = gve_alloc_stats_report(priv,
+					dev->data->nb_tx_queues,
+					dev->data->nb_rx_queues);
+			if (ret != 0) {
+				PMD_DRV_LOG(ERR,
+					"Failed to allocate region for stats reporting.");
+				return ret;
+			}
 		}
 		ret = process_priv->ctrl_ops->setup_stats_report(priv,
 				priv->stats_report_len,
@@ -804,6 +808,14 @@ gve_dev_stop(struct rte_eth_dev *dev)
 
 	pthread_mutex_lock(&priv->reset_lock);
 
+	/*
+	 * A recovery that overlapped this stop restored the burst functions
+	 * after the ethdev layer had replaced them with dummy ones.
+	 */
+	rte_eth_fp_ops[dev->data->port_id].rx_pkt_burst = rte_eth_pkt_burst_dummy;
+	rte_eth_fp_ops[dev->data->port_id].tx_pkt_burst = rte_eth_pkt_burst_dummy;
+	rte_eth_fp_ops[dev->data->port_id].tx_pkt_prepare = rte_eth_tx_pkt_prepare_dummy;
+
 	dev->data->dev_started = 0;
 	dev->data->dev_link.link_status = RTE_ETH_LINK_DOWN;
 
@@ -818,6 +830,13 @@ gve_dev_stop(struct rte_eth_dev *dev)
 
 	if (gve_is_gqi(dev->data->dev_private))
 		gve_free_stats_report(dev);
+
+	/*
+	 * Nothing frees the queues retired by a recovery while the port is
+	 * stopped. The datapath is quiesced by now, so free them here rather
+	 * than hold on to their mbufs and memory.
+	 */
+	gve_clean_zombie_queues(priv, true);
 
 	pthread_mutex_unlock(&priv->reset_lock);
 
@@ -938,7 +957,8 @@ gve_deconfigure_device_resources(struct gve_priv *priv)
 	}
 
 	process_priv = rte_eth_devices[priv->port_id].process_private;
-	if (process_priv->ctrl_ops->free_db_resources) {
+	if (process_priv->ctrl_ops->free_db_resources &&
+	    gve_get_admin_queue_ok(priv)) {
 		err = process_priv->ctrl_ops->free_db_resources(priv);
 		if (err)
 			PMD_DRV_LOG(ERR,
@@ -961,11 +981,21 @@ gve_dev_close(struct rte_eth_dev *dev)
 		return 0;
 	}
 
+	/*
+	 * Ensure status polling is stopped even if dev_started was cleared
+	 * by a failed proactive reset recovery.
+	 */
+	gve_stop_dev_status_polling(dev);
+
 	if (dev->data->dev_started) {
 		err = gve_dev_stop(dev);
 		if (err != 0)
 			PMD_DRV_LOG(ERR, "Failed to stop dev.");
 	}
+
+	/* Left behind when a proactive recovery fails. */
+	if (priv->stats_report_mem != NULL)
+		gve_free_stats_report(dev);
 
 	if (gve_get_flow_subsystem_ok(priv))
 		gve_teardown_flow_subsystem(priv);
@@ -997,50 +1027,6 @@ gve_dev_close(struct rte_eth_dev *dev)
 	dev->process_private = NULL;
 
 	return err;
-}
-
-static int
-gve_dev_reset(struct rte_eth_dev *dev)
-{
-	struct gve_process_private *process_priv = dev->process_private;
-	struct gve_priv *priv = dev->data->dev_private;
-	int err;
-
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
-		PMD_DRV_LOG(ERR,
-			"Device reset on port %u not supported in secondary processes.",
-			dev->data->port_id);
-		return -EPERM;
-	}
-
-	pthread_mutex_lock(&priv->reset_lock);
-
-	/* Tear down all device resources before re-initializing. */
-	if (gve_get_flow_subsystem_ok(priv))
-		gve_teardown_flow_subsystem(priv);
-
-	/*
-	 * Note that gve_teardown_flow_subsystem does not destroy the
-	 * flow_rule_lock. The lock is preserved across device resets and only
-	 * destroyed on dev_close.
-	 */
-	gve_free_queues(dev);
-	gve_deconfigure_device_resources(priv);
-	process_priv->ctrl_ops->free_ctrl_plane(priv);
-	gve_free_device_resources(priv);
-
-	err = gve_init_priv(priv, true);
-	if (err != 0) {
-		PMD_DRV_LOG(ERR,
-			"Failed to re-init device on port %u after reset.",
-			dev->data->port_id);
-		pthread_mutex_unlock(&priv->reset_lock);
-		return err;
-	}
-
-	pthread_mutex_unlock(&priv->reset_lock);
-
-	return 0;
 }
 
 static int
@@ -1164,6 +1150,7 @@ gve_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->flow_type_rss_offloads = GVE_RTE_RSS_OFFLOAD_ALL;
 	dev_info->hash_key_size = GVE_RSS_HASH_KEY_SIZE;
 	dev_info->reta_size = GVE_RSS_INDIR_SIZE;
+	dev_info->err_handle_mode = RTE_ETH_ERROR_HANDLE_MODE_PROACTIVE;
 
 	return 0;
 }
@@ -1654,7 +1641,7 @@ gve_flow_ops_get(struct rte_eth_dev *dev, const struct rte_flow_ops **ops)
 {
 	struct gve_priv *priv = dev->data->dev_private;
 
-	if (!gve_get_flow_subsystem_ok(priv))
+	if (priv->max_flow_rules == 0)
 		return -ENOTSUP;
 
 	*ops = &gve_flow_ops;
@@ -1693,55 +1680,6 @@ gve_read_clock(struct rte_eth_dev *dev, uint64_t *clock)
 
 	return 0;
 }
-
-static const struct eth_dev_ops gve_eth_dev_ops = {
-	.dev_configure        = gve_dev_configure,
-	.dev_start            = gve_dev_start,
-	.dev_stop             = gve_dev_stop,
-	.dev_close            = gve_dev_close,
-	.dev_reset            = gve_dev_reset,
-	.dev_infos_get        = gve_dev_info_get,
-	.rx_queue_setup       = gve_rx_queue_setup,
-	.tx_queue_setup       = gve_tx_queue_setup,
-	.rx_queue_release     = gve_rx_queue_release,
-	.tx_queue_release     = gve_tx_queue_release,
-	.flow_ops_get         = gve_flow_ops_get,
-	.link_update          = gve_link_update,
-	.stats_get            = gve_dev_stats_get,
-	.stats_reset          = gve_dev_stats_reset,
-	.mtu_set              = gve_dev_mtu_set,
-	.xstats_get           = gve_xstats_get,
-	.xstats_get_names     = gve_xstats_get_names,
-	.rss_hash_update      = gve_rss_hash_update,
-	.rss_hash_conf_get    = gve_rss_hash_conf_get,
-	.reta_update          = gve_rss_reta_update,
-	.reta_query           = gve_rss_reta_query,
-};
-
-static const struct eth_dev_ops gve_eth_dev_ops_dqo = {
-	.dev_configure        = gve_dev_configure,
-	.dev_start            = gve_dev_start,
-	.dev_stop             = gve_dev_stop,
-	.dev_close            = gve_dev_close,
-	.dev_reset            = gve_dev_reset,
-	.dev_infos_get        = gve_dev_info_get,
-	.rx_queue_setup       = gve_rx_queue_setup_dqo,
-	.tx_queue_setup       = gve_tx_queue_setup_dqo,
-	.rx_queue_release     = gve_rx_queue_release_dqo,
-	.tx_queue_release     = gve_tx_queue_release_dqo,
-	.flow_ops_get         = gve_flow_ops_get,
-	.link_update          = gve_link_update,
-	.stats_get            = gve_dev_stats_get,
-	.stats_reset          = gve_dev_stats_reset,
-	.mtu_set              = gve_dev_mtu_set,
-	.xstats_get           = gve_xstats_get,
-	.xstats_get_names     = gve_xstats_get_names,
-	.rss_hash_update      = gve_rss_hash_update,
-	.rss_hash_conf_get    = gve_rss_hash_conf_get,
-	.reta_update          = gve_rss_reta_update,
-	.reta_query           = gve_rss_reta_query,
-	.read_clock           = gve_read_clock,
-};
 
 static int
 pci_dev_msix_vec_count(struct rte_pci_device *pdev)
@@ -1866,6 +1804,269 @@ gve_set_default_ring_size_bounds(struct gve_priv *priv)
 	priv->min_rx_desc_cnt = GVE_DEFAULT_MIN_RX_RING_SIZE;
 }
 
+static int
+gve_recreate_queues(struct rte_eth_dev *dev)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	uint16_t port_id = dev->data->port_id;
+	uint16_t i;
+	int ret;
+
+	if (priv->rxq_configs == NULL || priv->txq_configs == NULL) {
+		PMD_DRV_LOG(ERR, "Port %u: Queue configurations not allocated",
+			    port_id);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < dev->data->nb_rx_queues; i++) {
+		struct gve_rxq_config *rx_cfg = &priv->rxq_configs[i];
+		struct gve_rx_queue *new_rxq = NULL;
+		struct gve_rx_queue *old_rxq;
+
+		if (!rx_cfg->allocated)
+			continue;
+
+		if (gve_is_gqi(priv))
+			ret = gve_rx_queue_setup_internal(dev, i,
+							  rx_cfg->nb_descriptors,
+							  rx_cfg->socket_id,
+							  &rx_cfg->conf,
+							  rx_cfg->mb_pool,
+							  &new_rxq);
+		else
+			ret = gve_rx_queue_setup_internal_dqo(dev, i,
+							      rx_cfg->nb_descriptors,
+							      rx_cfg->socket_id,
+							      &rx_cfg->conf,
+							      rx_cfg->mb_pool,
+							      &new_rxq);
+		if (ret != 0) {
+			PMD_DRV_LOG(ERR,
+				    "Port %u: Failed to re-create RX queue %u",
+				    port_id, i);
+			return ret;
+		}
+
+		old_rxq = dev->data->rx_queues[i];
+		/* Counters carry on from where the old queue left off. */
+		if (old_rxq != NULL)
+			new_rxq->stats = old_rxq->stats;
+		rte_atomic_thread_fence(rte_memory_order_release);
+		dev->data->rx_queues[i] = new_rxq;
+		if (old_rxq != NULL)
+			gve_add_zombie_rx_queue(priv, old_rxq);
+	}
+
+	for (i = 0; i < dev->data->nb_tx_queues; i++) {
+		struct gve_txq_config *tx_cfg = &priv->txq_configs[i];
+		struct gve_tx_queue *new_txq = NULL;
+		struct gve_tx_queue *old_txq;
+
+		if (!tx_cfg->allocated)
+			continue;
+
+		if (gve_is_gqi(priv))
+			ret = gve_tx_queue_setup_internal(dev, i,
+							  tx_cfg->nb_descriptors,
+							  tx_cfg->socket_id,
+							  &tx_cfg->conf,
+							  &new_txq);
+		else
+			ret = gve_tx_queue_setup_internal_dqo(dev, i,
+							      tx_cfg->nb_descriptors,
+							      tx_cfg->socket_id,
+							      &tx_cfg->conf,
+							      &new_txq);
+		if (ret != 0) {
+			PMD_DRV_LOG(ERR,
+				    "Port %u: Failed to re-create TX queue %u",
+				    port_id, i);
+			return ret;
+		}
+
+		old_txq = dev->data->tx_queues[i];
+		if (old_txq != NULL)
+			new_txq->stats = old_txq->stats;
+		rte_atomic_thread_fence(rte_memory_order_release);
+		dev->data->tx_queues[i] = new_txq;
+		if (old_txq != NULL)
+			gve_add_zombie_tx_queue(priv, old_txq);
+	}
+
+	return 0;
+}
+
+static void
+gve_set_link_down(struct rte_eth_dev *dev)
+{
+	struct rte_eth_link link = {
+		.link_status = RTE_ETH_LINK_DOWN,
+		.link_speed = RTE_ETH_SPEED_NUM_NONE,
+		.link_duplex = RTE_ETH_LINK_FULL_DUPLEX,
+		.link_autoneg = RTE_ETH_LINK_AUTONEG,
+	};
+
+	rte_eth_linkstatus_set(dev, &link);
+}
+
+/*
+ * Proactive recovery for device-initiated resets on a started port.
+ * Caller must hold priv->reset_lock and have checked that the port is
+ * started. Leaves dev_started == 1 on success, or transitions to
+ * dev_started == 0 with dummy burst handlers on failure. The caller reports
+ * the result to the application once it has released the lock.
+ */
+static int
+gve_internal_recover_device(struct rte_eth_dev *dev)
+{
+	struct gve_process_private *process_priv = dev->process_private;
+	struct gve_priv *priv = dev->data->dev_private;
+	uint16_t port_id = dev->data->port_id;
+	int ret;
+
+	rte_eth_dev_callback_process(dev, RTE_ETH_EVENT_ERR_RECOVERING, NULL);
+
+	gve_set_link_down(dev);
+
+	rte_eth_fp_ops[port_id].rx_pkt_burst = rte_eth_pkt_burst_dummy;
+	rte_eth_fp_ops[port_id].tx_pkt_burst = rte_eth_pkt_burst_dummy;
+	rte_eth_fp_ops[port_id].tx_pkt_prepare = rte_eth_tx_pkt_prepare_dummy;
+
+	rte_atomic_thread_fence(rte_memory_order_release);
+
+	gve_stop_dev_status_polling(dev);
+
+	/*
+	 * Release the control plane first so subsequent teardown does not
+	 * send AdminQ commands to a device that requested a reset.
+	 */
+	process_priv->ctrl_ops->free_ctrl_plane(priv);
+
+	if (gve_get_flow_subsystem_ok(priv))
+		gve_teardown_flow_subsystem(priv);
+
+	gve_deconfigure_device_resources(priv);
+
+	priv->reset_generation++;
+	priv->num_registered_pages = 0;
+	ret = process_priv->ctrl_ops->init_ctrl_plane(priv);
+	if (ret != 0) {
+		PMD_DRV_LOG(ERR,
+			    "Port %u: Failed to re-init control plane after reset",
+			    port_id);
+		goto recover_fail;
+	}
+
+	if (priv->max_flow_rules) {
+		ret = gve_setup_flow_subsystem(priv);
+		if (ret != 0) {
+			PMD_DRV_LOG(ERR,
+				    "Port %u: Failed to re-init flow subsystem after reset",
+				    port_id);
+			goto recover_fail;
+		}
+	}
+
+	ret = gve_configure_device_resources(priv);
+	if (ret != 0)
+		goto recover_fail;
+
+	if (priv->rss_config.key != NULL && priv->rss_config.indir != NULL &&
+	    priv->rss_config.key_size > 0 && priv->rss_config.indir_size > 0) {
+		struct gve_rss_config rss_conf;
+
+		/* A copy, because configure_rss updates priv->rss_config from it. */
+		ret = gve_init_rss_config_from_priv(priv, &rss_conf);
+		if (ret == 0) {
+			ret = process_priv->ctrl_ops->configure_rss(priv, &rss_conf);
+			gve_free_rss_config(&rss_conf);
+		}
+		if (ret != 0) {
+			PMD_DRV_LOG(ERR,
+				    "Port %u: Failed to restore RSS configuration: %d",
+				    port_id, ret);
+			goto recover_fail;
+		}
+	} else if (process_priv->ctrl_ops->query_rss != NULL) {
+		priv->rss_cache_dirty = true;
+	}
+
+	/*
+	 * Memzone names only distinguish two queue generations. Free any queue
+	 * retired by an earlier reset before allocating a third generation.
+	 */
+	gve_clean_zombie_queues(priv, true);
+
+	ret = gve_recreate_queues(dev);
+	if (ret != 0)
+		goto recover_fail;
+
+	/* Restores MTU, creates/starts HW queues, and updates link status. */
+	ret = gve_dev_start_locked(dev);
+	if (ret != 0) {
+		PMD_DRV_LOG(ERR,
+			    "Port %u: Failed to restart device after reset",
+			    port_id);
+		goto recover_fail;
+	}
+
+	rte_eth_fp_ops[port_id].rxq.data = dev->data->rx_queues;
+	rte_eth_fp_ops[port_id].txq.data = dev->data->tx_queues;
+
+	/* Ensure queue data pointers are visible before restoring burst fns. */
+	rte_atomic_thread_fence(rte_memory_order_release);
+
+	rte_eth_fp_ops[port_id].rx_pkt_burst = dev->rx_pkt_burst;
+	rte_eth_fp_ops[port_id].tx_pkt_burst = dev->tx_pkt_burst;
+	rte_eth_fp_ops[port_id].tx_pkt_prepare = dev->tx_pkt_prepare;
+
+	PMD_DRV_LOG(INFO, "Port %u: Proactive reset recovery successful",
+		    port_id);
+
+	return 0;
+
+recover_fail:
+	/*
+	 * Leave existing queue structures mapped behind rte_eth_pkt_burst_dummy
+	 * while worker lcores may still be polling; they will be freed when the
+	 * application calls rte_eth_dev_reset() or rte_eth_dev_close().
+	 */
+	dev->data->dev_started = 0;
+	gve_set_link_down(dev);
+	gve_clear_device_rings_ok(priv);
+	process_priv->ctrl_ops->free_ctrl_plane(priv);
+
+	if (gve_get_flow_subsystem_ok(priv))
+		gve_teardown_flow_subsystem(priv);
+	gve_deconfigure_device_resources(priv);
+
+	rte_eth_fp_ops[port_id].rx_pkt_burst = rte_eth_pkt_burst_dummy;
+	rte_eth_fp_ops[port_id].tx_pkt_burst = rte_eth_pkt_burst_dummy;
+	rte_eth_fp_ops[port_id].tx_pkt_prepare = rte_eth_tx_pkt_prepare_dummy;
+	PMD_DRV_LOG(ERR, "Port %u: Proactive reset recovery failed", port_id);
+
+	return ret;
+}
+
+/*
+ * rte_eth_dev_start() installs the fast-path burst functions and queue data
+ * pointers via eth_dev_fp_ops_setup() only after gve_dev_start() returns (and
+ * after link_update(), which may block on AdminQ). Defer proactive recovery
+ * until eth_dev_fp_ops_setup() has published them so ethdev cannot overwrite
+ * the dummy burst handlers while recovery is in progress.
+ */
+static bool
+gve_dev_fp_ops_ready(const struct rte_eth_dev *dev)
+{
+	uint16_t port_id = dev->data->port_id;
+
+	return rte_eth_fp_ops[port_id].rx_pkt_burst == dev->rx_pkt_burst &&
+	       rte_eth_fp_ops[port_id].tx_pkt_burst == dev->tx_pkt_burst &&
+	       rte_eth_fp_ops[port_id].tx_pkt_prepare == dev->tx_pkt_prepare &&
+	       rte_eth_fp_ops[port_id].rxq.data == dev->data->rx_queues &&
+	       rte_eth_fp_ops[port_id].txq.data == dev->data->tx_queues;
+}
+
 static void
 gve_check_device_status(void *arg)
 {
@@ -1874,22 +2075,50 @@ gve_check_device_status(void *arg)
 	struct gve_priv *priv = dev->data->dev_private;
 	int ret;
 
-	process_priv = rte_eth_devices[priv->port_id].process_private;
+	process_priv = dev->process_private;
+
+	gve_clean_zombie_queues(priv, false);
 
 	if (process_priv->ctrl_ops->check_device_needs_reset(priv)) {
-		PMD_DRV_LOG(INFO,
-			"Device on port %u requests a reset. Stopping device status polling.",
-			dev->data->port_id);
-		rte_eth_dev_callback_process(dev, RTE_ETH_EVENT_INTR_RESET,
-			NULL);
-	} else {
+		pthread_mutex_lock(&priv->reset_lock);
+
+		/*
+		 * Defend against TOCTOU by checking if the port is still
+		 * started and a reset is still needed after acquiring the lock.
+		 */
+		if (dev->data->dev_started &&
+		    gve_dev_fp_ops_ready(dev) &&
+		    process_priv->ctrl_ops->check_device_needs_reset(priv)) {
+			PMD_DRV_LOG(NOTICE,
+				    "Port %u: Device requested reset; starting recovery.",
+				    dev->data->port_id);
+
+			ret = gve_internal_recover_device(dev);
+			pthread_mutex_unlock(&priv->reset_lock);
+
+			/*
+			 * Report the result with the reset lock released: the
+			 * application may use the control path again from here.
+			 */
+			rte_eth_dev_callback_process(dev, ret == 0 ?
+					RTE_ETH_EVENT_RECOVERY_SUCCESS :
+					RTE_ETH_EVENT_RECOVERY_FAILED, NULL);
+
+			/* A successful recovery re-armed the poller. */
+			if (ret == 0)
+				return;
+		} else {
+			pthread_mutex_unlock(&priv->reset_lock);
+		}
+	}
+
+	if (dev->data->dev_started) {
 		ret = rte_eal_alarm_set(GVE_DEV_POLL_INTERVAL_US,
 					gve_check_device_status, dev);
-		if (ret != 0) {
+		if (ret != 0)
 			PMD_DRV_LOG(ERR,
-				"Port %u: Failed to re-arm alarm poller!",
-				dev->data->port_id);
-		}
+				    "Port %u: Failed to re-arm alarm poller!",
+				    dev->data->port_id);
 	}
 }
 
@@ -1922,6 +2151,163 @@ gve_stop_dev_status_polling(struct rte_eth_dev *dev)
 	/* Blocks until all in-progress callbacks have completed. */
 	rte_eal_alarm_cancel(gve_check_device_status, dev);
 }
+
+/*
+ * Application-initiated reset via rte_eth_dev_reset() on a stopped port.
+ * Leaves dev_started == 0 so the application can reconfigure and restart.
+ */
+static int
+gve_dev_reset(struct rte_eth_dev *dev)
+{
+	struct gve_process_private *process_priv = dev->process_private;
+	struct gve_priv *priv = dev->data->dev_private;
+	uint16_t port_id = dev->data->port_id;
+	int err;
+
+	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
+		PMD_DRV_LOG(ERR,
+			    "Device reset on port %u not supported in secondary processes.",
+			    port_id);
+		return -EPERM;
+	}
+
+	gve_stop_dev_status_polling(dev);
+
+	pthread_mutex_lock(&priv->reset_lock);
+	if (dev->data->dev_started) {
+		PMD_DRV_LOG(ERR, "Port %u must be stopped before reset",
+			    port_id);
+		err = -EBUSY;
+		goto out_unlock;
+	}
+
+	/*
+	 * Free the control plane first, which resets the device before
+	 * tearing down flows, device resources, and queues. That avoids
+	 * sending AdminQ commands (such as flow reset, resource deconfigure,
+	 * or queue page list unregister) to a device that may have requested
+	 * this reset.
+	 */
+	process_priv->ctrl_ops->free_ctrl_plane(priv);
+
+	/*
+	 * Note that gve_teardown_flow_subsystem does not destroy the
+	 * flow_rule_lock. The lock is preserved across device resets and only
+	 * destroyed on dev_close.
+	 */
+	if (gve_get_flow_subsystem_ok(priv))
+		gve_teardown_flow_subsystem(priv);
+
+	/* Left behind when a proactive recovery fails. */
+	if (priv->stats_report_mem != NULL)
+		gve_free_stats_report(dev);
+
+	gve_deconfigure_device_resources(priv);
+
+	gve_free_queues(dev);
+	gve_clean_zombie_queues(priv, true);
+	if (priv->rxq_configs != NULL)
+		memset(priv->rxq_configs, 0,
+		       priv->max_nb_rxq * sizeof(*priv->rxq_configs));
+	if (priv->txq_configs != NULL)
+		memset(priv->txq_configs, 0,
+		       priv->max_nb_txq * sizeof(*priv->txq_configs));
+
+	gve_free_rss_config(&priv->rss_config);
+
+	priv->num_registered_pages = 0;
+	err = process_priv->ctrl_ops->init_ctrl_plane(priv);
+	if (err != 0) {
+		PMD_DRV_LOG(ERR,
+			    "Port %u: Failed to re-init control plane during reset: %d",
+			    port_id, err);
+		goto out_unlock;
+	}
+
+	if (process_priv->ctrl_ops->query_rss != NULL)
+		priv->rss_cache_dirty = true;
+
+	if (priv->max_flow_rules) {
+		err = gve_setup_flow_subsystem(priv);
+		if (err != 0) {
+			PMD_DRV_LOG(ERR,
+				    "Port %u: Failed to re-init flow subsystem during reset: %d",
+				    port_id, err);
+			goto err_ctrl_plane;
+		}
+	}
+
+	err = gve_configure_device_resources(priv);
+	if (err != 0) {
+		PMD_DRV_LOG(ERR,
+			    "Port %u: Failed to configure device resources during reset: %d",
+			    port_id, err);
+		goto err_flow;
+	}
+
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return 0;
+
+err_flow:
+	if (gve_get_flow_subsystem_ok(priv))
+		gve_teardown_flow_subsystem(priv);
+err_ctrl_plane:
+	process_priv->ctrl_ops->free_ctrl_plane(priv);
+out_unlock:
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return err;
+}
+
+static const struct eth_dev_ops gve_eth_dev_ops = {
+	.dev_configure        = gve_dev_configure,
+	.dev_start            = gve_dev_start,
+	.dev_stop             = gve_dev_stop,
+	.dev_close            = gve_dev_close,
+	.dev_reset            = gve_dev_reset,
+	.dev_infos_get        = gve_dev_info_get,
+	.rx_queue_setup       = gve_rx_queue_setup,
+	.tx_queue_setup       = gve_tx_queue_setup,
+	.rx_queue_release     = gve_rx_queue_release,
+	.tx_queue_release     = gve_tx_queue_release,
+	.flow_ops_get         = gve_flow_ops_get,
+	.link_update          = gve_link_update,
+	.stats_get            = gve_dev_stats_get,
+	.stats_reset          = gve_dev_stats_reset,
+	.mtu_set              = gve_dev_mtu_set,
+	.xstats_get           = gve_xstats_get,
+	.xstats_get_names     = gve_xstats_get_names,
+	.rss_hash_update      = gve_rss_hash_update,
+	.rss_hash_conf_get    = gve_rss_hash_conf_get,
+	.reta_update          = gve_rss_reta_update,
+	.reta_query           = gve_rss_reta_query,
+};
+
+static const struct eth_dev_ops gve_eth_dev_ops_dqo = {
+	.dev_configure        = gve_dev_configure,
+	.dev_start            = gve_dev_start,
+	.dev_stop             = gve_dev_stop,
+	.dev_close            = gve_dev_close,
+	.dev_reset            = gve_dev_reset,
+	.dev_infos_get        = gve_dev_info_get,
+	.rx_queue_setup       = gve_rx_queue_setup_dqo,
+	.tx_queue_setup       = gve_tx_queue_setup_dqo,
+	.rx_queue_release     = gve_rx_queue_release_dqo,
+	.tx_queue_release     = gve_tx_queue_release_dqo,
+	.flow_ops_get         = gve_flow_ops_get,
+	.link_update          = gve_link_update,
+	.stats_get            = gve_dev_stats_get,
+	.stats_reset          = gve_dev_stats_reset,
+	.mtu_set              = gve_dev_mtu_set,
+	.xstats_get           = gve_xstats_get,
+	.xstats_get_names     = gve_xstats_get_names,
+	.rss_hash_update      = gve_rss_hash_update,
+	.rss_hash_conf_get    = gve_rss_hash_conf_get,
+	.reta_update          = gve_rss_reta_update,
+	.reta_query           = gve_rss_reta_query,
+	.read_clock           = gve_read_clock,
+};
 
 static int
 gve_adminq_get_device_properties(struct gve_priv *priv)

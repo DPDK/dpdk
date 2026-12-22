@@ -687,6 +687,9 @@ gve_rx_queue_stop_dqo(struct rte_eth_dev *dev, uint16_t rx_queue_id)
 		return -EINVAL;
 
 	rxq = dev->data->rx_queues[rx_queue_id];
+	if (rxq == NULL)
+		return 0;
+
 	gve_release_rxq_mbufs_dqo(rxq);
 	gve_reset_rx_ring_state_dqo(rxq);
 
@@ -703,9 +706,12 @@ gve_stop_rx_queues_dqo(struct rte_eth_dev *dev)
 	uint16_t i;
 	int err;
 
-	err = process_priv->ctrl_ops->destroy_rx_queues(hw, dev->data->nb_rx_queues);
-	if (err != 0)
-		PMD_DRV_LOG(WARNING, "failed to destroy rxqs");
+	if (gve_get_admin_queue_ok(hw)) {
+		err = process_priv->ctrl_ops->destroy_rx_queues(hw,
+								dev->data->nb_rx_queues);
+		if (err != 0)
+			PMD_DRV_LOG(WARNING, "failed to destroy rxqs");
+	}
 
 	for (i = 0; i < dev->data->nb_rx_queues; i++)
 		if (gve_rx_queue_stop_dqo(dev, i) != 0)

@@ -65,7 +65,12 @@ New Features
 
 * **Updated Google gve driver.**
 
-  Added scattered Rx support on DQO queues.
+  * Added scattered Rx support on DQO queues.
+  * Added support for proactive device reset recovery
+    (``RTE_ETH_ERROR_HANDLE_MODE_PROACTIVE``),
+    replacing ``RTE_ETH_EVENT_INTR_RESET`` with the standard recovery events
+    (``RTE_ETH_EVENT_ERR_RECOVERING``, ``RTE_ETH_EVENT_RECOVERY_SUCCESS``,
+    and ``RTE_ETH_EVENT_RECOVERY_FAILED``).
 
 * **Updated Huawei hinic3 ethernet driver.**
 
