@@ -2393,7 +2393,7 @@ static const struct gve_ctrl_ops gve_adminq_ops = {
 };
 
 static int
-gve_init_priv(struct gve_priv *priv, bool skip_describe_device)
+gve_init_priv(struct gve_priv *priv)
 {
 	struct gve_process_private *process_priv;
 	int num_ntfy;
@@ -2406,9 +2406,6 @@ gve_init_priv(struct gve_priv *priv, bool skip_describe_device)
 		PMD_DRV_LOG(ERR, "Failed to alloc control plane: err=%d", err);
 		return err;
 	}
-
-	if (skip_describe_device)
-		goto setup_device;
 
 	/* Set default descriptor counts */
 	gve_set_default_ring_size_bounds(priv);
@@ -2465,7 +2462,6 @@ gve_init_priv(struct gve_priv *priv, bool skip_describe_device)
 		goto free_queue_configs;
 	}
 
-setup_device:
 	if (process_priv->ctrl_ops->query_rss != NULL)
 		priv->rss_cache_dirty = true;
 	if (priv->max_flow_rules) {
@@ -2488,16 +2484,14 @@ free_flow_subsystem:
 	if (gve_get_flow_subsystem_ok(priv))
 		gve_teardown_flow_subsystem(priv);
 free_queue_configs:
-	if (!skip_describe_device) {
-		free(priv->zombie_tx_queues);
-		priv->zombie_tx_queues = NULL;
-		free(priv->zombie_rx_queues);
-		priv->zombie_rx_queues = NULL;
-		free(priv->txq_configs);
-		priv->txq_configs = NULL;
-		free(priv->rxq_configs);
-		priv->rxq_configs = NULL;
-	}
+	free(priv->zombie_tx_queues);
+	priv->zombie_tx_queues = NULL;
+	free(priv->zombie_rx_queues);
+	priv->zombie_rx_queues = NULL;
+	free(priv->txq_configs);
+	priv->txq_configs = NULL;
+	free(priv->rxq_configs);
+	priv->rxq_configs = NULL;
 free_ctrl_plane:
 	process_priv->ctrl_ops->free_ctrl_plane(priv);
 	gve_free_device_resources(priv);
@@ -2572,7 +2566,7 @@ gve_dev_init(struct rte_eth_dev *eth_dev)
 	pthread_mutexattr_destroy(&mutexattr);
 
 	priv->mbuf_timestamp_offset = -1;
-	err = gve_init_priv(priv, false);
+	err = gve_init_priv(priv);
 	if (err) {
 		pthread_mutex_destroy(&priv->flow_rule_lock);
 		pthread_mutex_destroy(&priv->nic_ts_lock);
