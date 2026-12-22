@@ -7,7 +7,6 @@
 
 #include <ethdev_driver.h>
 #include <ethdev_pci.h>
-#include <rte_alarm.h>
 #include <rte_ether.h>
 #include <rte_pci.h>
 #include <pthread.h>
@@ -66,7 +65,7 @@
 	RTE_ETH_RSS_NONFRAG_IPV6_UDP |	\
 	RTE_ETH_RSS_IPV6_UDP_EX)
 
-#define GVE_DEV_POLL_INTERVAL_US (1 * 1000 * 1000) /* 1 second in microseconds */
+#define GVE_DEV_POLL_INTERVAL_MS 100
 
 /* A list of pages registered with the device during setup and used by a queue
  * as buffers
@@ -352,6 +351,13 @@ struct gve_ctrl_ops {
 
 struct gve_process_private {
 	const struct gve_ctrl_ops *ctrl_ops;
+
+	/* Primary-process device status polling thread */
+	rte_thread_t dev_status_thread;
+	pthread_mutex_t dev_status_lock;
+	pthread_cond_t dev_status_cond;
+	bool dev_status_thread_started;
+	bool dev_status_poller_run;
 };
 
 struct gve_priv {

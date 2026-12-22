@@ -253,6 +253,12 @@ The application should register a callback for the recovery events:
    rte_eth_dev_callback_register(port_id, RTE_ETH_EVENT_RECOVERY_FAILED,
                                  dev_recovery_callback, NULL);
 
+The callbacks run on the driver's device status thread.
+Do not call ``rte_eth_dev_stop()``, ``rte_eth_dev_reset()``
+or ``rte_eth_dev_close()`` from within a callback,
+because these functions wait for that thread to exit;
+defer them to another thread instead.
+
 If recovery fails, the port is left stopped
 and its Rx/Tx burst functions remain dummy handlers.
 The application should close the port;
