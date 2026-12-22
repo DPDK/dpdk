@@ -8,6 +8,7 @@ if is_windows
 endif
 
 IMB_required_ver = '1.0.0'
+IMB_max_ver = '3.0.0'
 IMB_header = '#include<intel-ipsec-mb.h>'
 if arch_subdir == 'arm'
     IMB_header = '#include<ipsec-mb.h>'
@@ -28,9 +29,11 @@ else
     imb_ver = cc.get_define('IMB_VERSION_STR',
         prefix : IMB_header).split('"')[1]
 
-    if (imb_ver == '') or (imb_ver.version_compare('<' + IMB_required_ver))
-        reason = 'IPSec_MB version >= @0@ is required, found version @1@'.format(
-            IMB_required_ver, imb_ver)
+    if (imb_ver == '' or
+            imb_ver.version_compare('<' + IMB_required_ver) or
+            imb_ver.version_compare('>=' + IMB_max_ver))
+        reason = 'IPSec_MB version >= @0@ and < @1@ is required, found version @2@'.format(
+            IMB_required_ver, IMB_max_ver, imb_ver)
         build = false
     endif
 endif
