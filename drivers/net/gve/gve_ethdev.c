@@ -606,17 +606,12 @@ gve_rx_check_scatter(struct rte_eth_dev *dev, uint16_t mtu)
 }
 
 static int
-gve_dev_start(struct rte_eth_dev *dev)
+gve_dev_start_locked(struct rte_eth_dev *dev)
 {
 	struct gve_process_private *process_priv = dev->process_private;
 	struct gve_priv *priv = dev->data->dev_private;
 	uint16_t i;
 	int ret;
-
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
-		PMD_DRV_LOG(WARNING, "Cannot start device in secondary.");
-		return -EPERM;
-	}
 
 	/* rte_eth_dev_configure() sets the MTU and the Rx offloads without
 	 * calling mtu_set, and keeps Rx queues already set up, so check them
@@ -675,6 +670,24 @@ gve_dev_start(struct rte_eth_dev *dev)
 	gve_start_dev_status_polling(dev);
 
 	return 0;
+}
+
+static int
+gve_dev_start(struct rte_eth_dev *dev)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	int ret;
+
+	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
+		PMD_DRV_LOG(WARNING, "Cannot start device in secondary.");
+		return -EPERM;
+	}
+
+	pthread_mutex_lock(&priv->reset_lock);
+	ret = gve_dev_start_locked(dev);
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return ret;
 }
 
 static void
@@ -783,9 +796,13 @@ gve_dev_stop(struct rte_eth_dev *dev)
 
 	/*
 	 * Block until all polling callbacks have concluded before tearing down
-	 * any device resources.
+	 * any device resources. Do so before trying to acquire the reset lock
+	 * because a polling callback could be invoking a reset which will
+	 * itself try to acquire the lock.
 	 */
 	gve_stop_dev_status_polling(dev);
+
+	pthread_mutex_lock(&priv->reset_lock);
 
 	dev->data->dev_started = 0;
 	dev->data->dev_link.link_status = RTE_ETH_LINK_DOWN;
@@ -801,6 +818,8 @@ gve_dev_stop(struct rte_eth_dev *dev)
 
 	if (gve_is_gqi(dev->data->dev_private))
 		gve_free_stats_report(dev);
+
+	pthread_mutex_unlock(&priv->reset_lock);
 
 	return 0;
 }
@@ -964,6 +983,7 @@ gve_dev_close(struct rte_eth_dev *dev)
 
 	pthread_mutex_destroy(&priv->flow_rule_lock);
 	pthread_mutex_destroy(&priv->nic_ts_lock);
+	pthread_mutex_destroy(&priv->reset_lock);
 
 	free(priv->rxq_configs);
 	priv->rxq_configs = NULL;
@@ -992,6 +1012,8 @@ gve_dev_reset(struct rte_eth_dev *dev)
 		return -EPERM;
 	}
 
+	pthread_mutex_lock(&priv->reset_lock);
+
 	/* Tear down all device resources before re-initializing. */
 	if (gve_get_flow_subsystem_ok(priv))
 		gve_teardown_flow_subsystem(priv);
@@ -1011,8 +1033,11 @@ gve_dev_reset(struct rte_eth_dev *dev)
 		PMD_DRV_LOG(ERR,
 			"Failed to re-init device on port %u after reset.",
 			dev->data->port_id);
+		pthread_mutex_unlock(&priv->reset_lock);
 		return err;
 	}
+
+	pthread_mutex_unlock(&priv->reset_lock);
 
 	return 0;
 }
@@ -1351,7 +1376,7 @@ gve_xstats_get_names(struct rte_eth_dev *dev,
 }
 
 static int
-gve_rss_hash_update(struct rte_eth_dev *dev,
+gve_rss_hash_update_locked(struct rte_eth_dev *dev,
 			struct rte_eth_rss_conf *rss_conf)
 {
 	struct gve_process_private *process_priv = dev->process_private;
@@ -1427,7 +1452,23 @@ err:
 }
 
 static int
-gve_rss_hash_conf_get(struct rte_eth_dev *dev,
+gve_rss_hash_update(struct rte_eth_dev *dev, struct rte_eth_rss_conf *rss_conf)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	int err;
+
+	err = pthread_mutex_trylock(&priv->reset_lock);
+	if (err != 0)
+		return -err;
+
+	err = gve_rss_hash_update_locked(dev, rss_conf);
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return err;
+}
+
+static int
+gve_rss_hash_conf_get_locked(struct rte_eth_dev *dev,
 			struct rte_eth_rss_conf *rss_conf)
 {
 	struct gve_priv *priv = dev->data->dev_private;
@@ -1458,7 +1499,23 @@ gve_rss_hash_conf_get(struct rte_eth_dev *dev,
 }
 
 static int
-gve_rss_reta_update(struct rte_eth_dev *dev,
+gve_rss_hash_conf_get(struct rte_eth_dev *dev, struct rte_eth_rss_conf *rss_conf)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	int err;
+
+	err = pthread_mutex_trylock(&priv->reset_lock);
+	if (err != 0)
+		return -err;
+
+	err = gve_rss_hash_conf_get_locked(dev, rss_conf);
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return err;
+}
+
+static int
+gve_rss_reta_update_locked(struct rte_eth_dev *dev,
 	struct rte_eth_rss_reta_entry64 *reta_conf, uint16_t reta_size)
 {
 	struct gve_process_private *process_priv = dev->process_private;
@@ -1511,7 +1568,24 @@ gve_rss_reta_update(struct rte_eth_dev *dev,
 }
 
 static int
-gve_rss_reta_query(struct rte_eth_dev *dev,
+gve_rss_reta_update(struct rte_eth_dev *dev,
+		    struct rte_eth_rss_reta_entry64 *reta_conf, uint16_t reta_size)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	int err;
+
+	err = pthread_mutex_trylock(&priv->reset_lock);
+	if (err != 0)
+		return -err;
+
+	err = gve_rss_reta_update_locked(dev, reta_conf, reta_size);
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return err;
+}
+
+static int
+gve_rss_reta_query_locked(struct rte_eth_dev *dev,
 	struct rte_eth_rss_reta_entry64 *reta_conf, uint16_t reta_size)
 {
 	struct gve_process_private *process_priv = dev->process_private;
@@ -1555,6 +1629,23 @@ gve_rss_reta_query(struct rte_eth_dev *dev,
 	}
 
 	return 0;
+}
+
+static int
+gve_rss_reta_query(struct rte_eth_dev *dev,
+		   struct rte_eth_rss_reta_entry64 *reta_conf, uint16_t reta_size)
+{
+	struct gve_priv *priv = dev->data->dev_private;
+	int err;
+
+	err = pthread_mutex_trylock(&priv->reset_lock);
+	if (err != 0)
+		return -err;
+
+	err = gve_rss_reta_query_locked(dev, reta_conf, reta_size);
+	pthread_mutex_unlock(&priv->reset_lock);
+
+	return err;
 }
 
 static int
@@ -2077,8 +2168,11 @@ gve_dev_init(struct rte_eth_dev *eth_dev)
 
 	pthread_mutexattr_init(&mutexattr);
 	pthread_mutexattr_setpshared(&mutexattr, PTHREAD_PROCESS_SHARED);
+
 	pthread_mutex_init(&priv->flow_rule_lock, &mutexattr);
 	pthread_mutex_init(&priv->nic_ts_lock, &mutexattr);
+	pthread_mutex_init(&priv->reset_lock, &mutexattr);
+
 	pthread_mutexattr_destroy(&mutexattr);
 
 	priv->mbuf_timestamp_offset = -1;
@@ -2086,6 +2180,7 @@ gve_dev_init(struct rte_eth_dev *eth_dev)
 	if (err) {
 		pthread_mutex_destroy(&priv->flow_rule_lock);
 		pthread_mutex_destroy(&priv->nic_ts_lock);
+		pthread_mutex_destroy(&priv->reset_lock);
 		goto free_process_priv;
 	}
 

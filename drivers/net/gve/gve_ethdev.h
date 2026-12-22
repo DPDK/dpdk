@@ -395,6 +395,8 @@ struct gve_priv {
 	struct gve_rx_queue **zombie_rx_queues;
 	struct gve_tx_queue **zombie_tx_queues;
 
+	pthread_mutex_t reset_lock;
+
 	struct gve_registers __iomem *reg_bar0; /* see gve_register.h */
 	rte_be32_t __iomem *db_bar; /* "array" of doorbells */
 	struct rte_pci_device *pci_dev;
