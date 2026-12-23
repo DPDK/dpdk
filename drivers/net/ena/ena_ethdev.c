@@ -1390,13 +1390,18 @@ static int ena_start(struct rte_eth_dev *dev)
 	if (rc)
 		return rc;
 
-	rc = ena_queue_start_all(dev, ENA_RING_TYPE_RX);
+	/* Create the Tx queues before the Rx queues, as the Linux driver
+	 * does: some devices (e.g. on m8i instances) stop delivering packets
+	 * to the Rx queues on a restart if a Tx queue is created once their
+	 * buffers have been posted.
+	 */
+	rc = ena_queue_start_all(dev, ENA_RING_TYPE_TX);
 	if (rc)
 		return rc;
 
-	rc = ena_queue_start_all(dev, ENA_RING_TYPE_TX);
+	rc = ena_queue_start_all(dev, ENA_RING_TYPE_RX);
 	if (rc)
-		goto err_start_tx;
+		goto err_start_rx;
 
 	if (adapter->enable_frag_bypass) {
 		rc = ena_com_set_frag_bypass(&adapter->ena_dev, true);
@@ -1429,9 +1434,9 @@ static int ena_start(struct rte_eth_dev *dev)
 	return 0;
 
 err_rss_init:
-	ena_queue_stop_all(dev, ENA_RING_TYPE_TX);
-err_start_tx:
 	ena_queue_stop_all(dev, ENA_RING_TYPE_RX);
+err_start_rx:
+	ena_queue_stop_all(dev, ENA_RING_TYPE_TX);
 	return rc;
 }
 
