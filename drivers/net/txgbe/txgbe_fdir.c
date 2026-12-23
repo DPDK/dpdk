@@ -199,7 +199,7 @@ txgbe_fdir_set_input_mask(struct rte_eth_dev *dev)
 	/* use the L4 protocol mask for raw IPv4/IPv6 traffic */
 	if (info->mask.pkt_type_mask == 0 && info->mask.dst_port_mask == 0 &&
 	    info->mask.src_port_mask == 0)
-		info->mask.pkt_type_mask |= TXGBE_FDIRMSK_L4P;
+		fdirm |= TXGBE_FDIRMSK_L4P;
 
 	fdirm |= info->mask.pkt_type_mask;
 	wr32(hw, TXGBE_FDIRMSK, fdirm);
