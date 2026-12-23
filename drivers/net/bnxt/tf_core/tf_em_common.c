@@ -27,11 +27,6 @@
 /* Number of pointers per page_size */
 #define MAX_PAGE_PTRS(page_size)  ((page_size) / sizeof(void *))
 
-/**
- * Host or system
- */
-static enum tf_mem_type mem_type;
-
 /* API defined in tf_em.h */
 int
 tf_create_tbl_pool_external(enum tf_dir dir,
@@ -955,8 +950,6 @@ tf_em_ext_common_bind(struct tf *tfp,
 			return rc;
 		}
 	}
-
-	mem_type = parms->mem_type;
 
 	return 0;
 }
