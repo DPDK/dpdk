@@ -47,7 +47,6 @@ static struct fslmc_vfio_container vfio_container;
 static int container_device_fd;
 char *fslmc_container;
 static int fslmc_iommu_type;
-static uint32_t *msi_intr_vaddr;
 void *(*rte_mcp_ptr_list);
 
 void *
@@ -189,7 +188,6 @@ static int vfio_map_irq_region(struct fslmc_vfio_group *group)
 		return -errno;
 	}
 
-	msi_intr_vaddr = (uint32_t *)((char *)(vaddr) + 64);
 	map.vaddr = (unsigned long)vaddr;
 	ret = ioctl(group->container->fd, VFIO_IOMMU_MAP_DMA, &map);
 	if (ret == 0)
