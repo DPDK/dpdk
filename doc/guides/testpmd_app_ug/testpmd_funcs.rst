@@ -365,6 +365,9 @@ The available information categories are:
 
 * ``flowgen``: Multi-flow generation mode.
   Originates a number of flows (with varying destination IP addresses), and terminate receive traffic.
+  The source Ethernet address is that of the transmitting interface.
+  The destination Ethernet address can be set with the ``--eth-peer`` or ``--eth-peers-configfile``
+  command-line options, or the ``set eth-peer`` command.
 
 * ``rxonly``: Receives packets but doesn't transmit them.
 
