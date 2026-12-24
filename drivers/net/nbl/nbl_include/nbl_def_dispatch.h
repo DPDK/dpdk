@@ -40,7 +40,7 @@ struct nbl_dispatch_ops {
 	int (*set_mtu)(void *priv, u16 vsi_id, u16 mtu);
 	int (*alloc_txrx_queues)(void *priv, u16 vsi_id, u16 queue_num);
 	void (*free_txrx_queues)(void *priv, u16 vsi_id);
-	u16 (*get_vsi_id)(void *priv);
+	u16 (*get_vsi_id)(void *priv, u16 type);
 	void (*get_eth_id)(void *priv, u16 vsi_id, u8 *eth_mode, u8 *eth_id);
 	int (*setup_txrx_queues)(void *priv, u16 vsi_id, u16 queue_num);
 	void (*remove_txrx_queues)(void *priv, u16 vsi_id);

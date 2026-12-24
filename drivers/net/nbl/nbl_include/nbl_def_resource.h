@@ -26,7 +26,7 @@ struct nbl_resource_ops {
 			    struct nbl_register_net_param *register_param,
 			    struct nbl_register_net_result *register_result);
 	int (*unregister_net)(void *priv);
-	u16 (*get_vsi_id)(void *priv);
+	u16 (*get_vsi_id)(void *priv, u16 type);
 	void (*get_eth_id)(void *priv, u16 vsi_id, u8 *eth_mode, u8 *eth_id);
 	u16 (*get_vsi_global_qid)(void *priv, u16 vsi_id, u16 local_qid);
 	int (*setup_q2vsi)(void *priv, u16 vsi_id);

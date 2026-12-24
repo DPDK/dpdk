@@ -328,6 +328,11 @@ struct nbl_chan_param_register_net_info {
 struct nbl_chan_param_get_vsi_id {
 	u16 vsi_id;
 	u16 type;
+	/*
+	 * Match the kernel parameter layout. The kernel gets the mailbox
+	 * source function ID from the descriptor.
+	 */
+	u16 sfid;
 };
 
 struct nbl_chan_param_get_eth_id {
