@@ -867,19 +867,28 @@ txgbe_fdir_filter_program(struct rte_eth_dev *dev,
 	}
 
 	if (del) {
-		err = txgbe_remove_fdir_filter(info, &rule->input);
-		if (err < 0) {
-			PMD_DRV_LOG(ERR,
-				"No such fdir filter to delete %d!", err);
-			return err;
+		node = txgbe_fdir_filter_lookup(info, &rule->input);
+		if (node == NULL) {
+			PMD_DRV_LOG(ERR, "No such fdir filter to delete!");
+			return -ENOENT;
 		}
 
 		err = fdir_erase_filter_raptor(hw, fdirhash);
-		if (err < 0)
+		if (err < 0) {
 			PMD_DRV_LOG(ERR, "Fail to delete FDIR filter!");
-		else
-			PMD_DRV_LOG(DEBUG, "Success to delete FDIR filter!");
-		return err;
+			return err;
+		}
+
+		err = txgbe_remove_fdir_filter(info, &rule->input);
+		if (err < 0) {
+			PMD_DRV_LOG(ERR,
+				"Fail to remove fdir filter from hash table %d!",
+				err);
+			return err;
+		}
+
+		PMD_DRV_LOG(DEBUG, "Success to delete FDIR filter!");
+		return 0;
 	}
 
 	/* add or update an fdir filter*/
