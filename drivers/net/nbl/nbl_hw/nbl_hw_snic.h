@@ -2,10 +2,14 @@
  * Copyright 2025 Nebulamatrix Technology Co., Ltd.
  */
 
-#ifndef _NBL_HW_LEONIS_SNIC_H_
-#define _NBL_HW_LEONIS_SNIC_H_
+#ifndef _NBL_HW_SNIC_H_
+#define _NBL_HW_SNIC_H_
 
-#include "../nbl_hw.h"
+#include "nbl_hw.h"
+
+/* Draco function BAR0 BDF capture register. */
+#define NBL_PCOMPLETER_BDF_CAPTURE_OFFSET		(0x1010)
+#define NBL_PCOMPLETER_PF_SHIFT			(28)
 
 /* MAILBOX BAR2 */
 #define NBL_MAILBOX_NOTIFY_ADDR			(0x00000000)
@@ -24,7 +28,10 @@ struct nbl_mailbox_qinfo_cfg_rx_table {
 	u32 rsv1:28;
 	u32 rx_queue_rst:1;
 	u32 rx_queue_en:1;
-	u32 rsv2:30;
+	/* Draco status bits, reserved on Leonis. */
+	u32 rx_rdif_err:1;
+	u32 rx_ptr_err:1;
+	u32 rsv2:28;
 };
 
 /* mailbox BAR qinfo_cfg_tx_table */
@@ -35,7 +42,10 @@ struct nbl_mailbox_qinfo_cfg_tx_table {
 	u32 rsv1:28;
 	u32 tx_queue_rst:1;
 	u32 tx_queue_en:1;
-	u32 rsv2:30;
+	/* Draco status bits, reserved on Leonis. */
+	u32 tx_rdif_err:1;
+	u32 tx_ptr_err:1;
+	u32 rsv2:28;
 };
 
 /* mailbox BAR qinfo_cfg_dbg_table */
