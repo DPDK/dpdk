@@ -10,12 +10,14 @@ const struct nbl_product_core_ops nbl_product_core_ops[NBL_PRODUCT_MAX] = {
 		.hw_remove	= nbl_hw_remove_snic,
 		.res_init	= nbl_res_init_leonis,
 		.res_remove	= nbl_res_remove_leonis,
-		.chan_init	= nbl_chan_init_leonis,
-		.chan_remove	= nbl_chan_remove_leonis,
+		.chan_init	= nbl_chan_init,
+		.chan_remove	= nbl_chan_remove,
 	},
 	[NBL_DRACO_TYPE] = {
 		.hw_init	= nbl_hw_init_snic,
 		.hw_remove	= nbl_hw_remove_snic,
+		.chan_init	= nbl_chan_init,
+		.chan_remove	= nbl_chan_remove,
 	},
 };
 

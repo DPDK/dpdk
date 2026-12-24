@@ -21,6 +21,24 @@
 #define NBL_CHAN_RX_DESC(rx_ring, i) \
 	(&(((struct nbl_chan_rx_desc *)((rx_ring)->desc))[i]))
 
+/* Use these accessors for fields whose offsets differ between products. */
+#define NBL_CHAN_DESC_R(product_type, desc, field) \
+	({ \
+		typeof(desc) _desc = (desc); \
+		(product_type) == NBL_LEONIS_TYPE ? \
+			_desc->NBL_NAME(field) : _desc->NBL_NAME(field##_v2); \
+	})
+
+#define NBL_CHAN_DESC_W(product_type, desc, field, value) \
+	do { \
+		typeof(value) _value = (value); \
+		typeof(desc) _desc = (desc); \
+		if ((product_type) == NBL_LEONIS_TYPE) \
+			_desc->NBL_NAME(field) = _value; \
+		else \
+			_desc->NBL_NAME(field##_v2) = _value; \
+	} while (0)
+
 #define NBL_CHAN_QUEUE_LEN			64
 #define NBL_CHAN_BUF_LEN			4096
 
@@ -54,18 +72,34 @@ struct __rte_packed_begin nbl_chan_tx_desc {
 	uint16_t srcid;
 	uint16_t dstid;
 	uint16_t data_len;
-	uint16_t buf_len;
-	uint64_t buf_addr;
+	union {
+		struct __rte_packed_begin {
+			uint16_t buf_len;
+			uint64_t buf_addr;
+		} __rte_packed_end;
+		struct __rte_packed_begin {
+			uint64_t buf_addr_v2;
+			uint16_t buf_len_v2;
+		} __rte_packed_end;
+	};
 	uint16_t msg_type;
-	uint8_t data[16];
+	uint8_t data[NBL_CHAN_TX_DESC_EMBEDDED_DATA_LEN];
 	uint16_t msgid;
 	uint8_t rsv[26];
 } __rte_packed_end;
 
 struct __rte_packed_begin nbl_chan_rx_desc {
 	uint16_t flags;
-	uint32_t buf_len;
-	uint16_t buf_id;
+	union {
+		struct __rte_packed_begin {
+			uint32_t buf_len;
+			uint16_t buf_id;
+		} __rte_packed_end;
+		struct __rte_packed_begin {
+			uint16_t buf_id_v2;
+			uint32_t buf_len_v2;
+		} __rte_packed_end;
+	};
 	uint64_t buf_addr;
 } __rte_packed_end;
 
@@ -121,19 +155,12 @@ struct nbl_chan_msg_handler {
 
 struct nbl_channel_mgt {
 	uint32_t mode;
+	enum nbl_product_type product_type;
 	struct nbl_common_info *common;
 	struct nbl_hw_ops_tbl *hw_ops_tbl;
 	union nbl_chan_info *chan_info;
 	struct nbl_chan_msg_handler msg_handler[NBL_CHAN_MSG_MAX];
 	enum nbl_chan_state state;
-};
-
-/* Mgt structure for each product.
- * Every individual mgt must have the common mgt as its first member, and contains its unique
- * data structure in the reset of it.
- */
-struct nbl_channel_mgt_leonis {
-	struct nbl_channel_mgt chan_mgt;
 };
 
 #endif
