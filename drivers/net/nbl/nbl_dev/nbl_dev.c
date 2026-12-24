@@ -837,12 +837,21 @@ static int nbl_dev_teardown_chan_queue(struct nbl_adapter *adapter)
 	return ret;
 }
 
-static int nbl_dev_leonis_init(void *adapter)
+static int nbl_dev_snic_init(void *p)
 {
-	return nbl_dev_setup_chan_queue((struct nbl_adapter *)adapter);
+	struct nbl_adapter *adapter = (struct nbl_adapter *)p;
+	struct nbl_common_info *common = NBL_ADAPTER_TO_COMMON(adapter);
+
+	if (adapter->caps.product_type == NBL_DRACO_TYPE &&
+	    NBL_IS_NOT_COEXISTENCE(common) && !common->is_vf) {
+		NBL_LOG(ERR, "draco PF only supports coexistence");
+		return -ENOTSUP;
+	}
+
+	return nbl_dev_setup_chan_queue(adapter);
 }
 
-static void nbl_dev_leonis_uninit(void *adapter)
+static void nbl_dev_snic_uninit(void *adapter)
 {
 	nbl_dev_teardown_chan_queue((struct nbl_adapter *)adapter);
 }
@@ -959,7 +968,7 @@ configure_msix_map_failed:
 	return ret;
 }
 
-static int nbl_dev_leonis_start(void *p)
+static int nbl_dev_snic_start(void *p)
 {
 	struct nbl_adapter *adapter = (struct nbl_adapter *)p;
 	struct nbl_dev_mgt *dev_mgt = NBL_ADAPTER_TO_DEV_MGT(adapter);
@@ -977,7 +986,7 @@ static int nbl_dev_leonis_start(void *p)
 	return 0;
 }
 
-static void nbl_dev_leonis_stop(void *p)
+static void nbl_dev_snic_stop(void *p)
 {
 	struct nbl_adapter *adapter = (struct nbl_adapter *)p;
 	struct nbl_dev_mgt *dev_mgt = NBL_ADAPTER_TO_DEV_MGT(adapter);
@@ -1328,10 +1337,16 @@ int nbl_dev_start(void *p)
 
 const struct nbl_product_dev_ops nbl_product_dev_ops[NBL_PRODUCT_MAX] = {
 	[NBL_LEONIS_TYPE] = {
-		.dev_init	= nbl_dev_leonis_init,
-		.dev_uninit	= nbl_dev_leonis_uninit,
-		.dev_start	= nbl_dev_leonis_start,
-		.dev_stop	= nbl_dev_leonis_stop,
+		.dev_init	= nbl_dev_snic_init,
+		.dev_uninit	= nbl_dev_snic_uninit,
+		.dev_start	= nbl_dev_snic_start,
+		.dev_stop	= nbl_dev_snic_stop,
+	},
+	[NBL_DRACO_TYPE] = {
+		.dev_init	= nbl_dev_snic_init,
+		.dev_uninit	= nbl_dev_snic_uninit,
+		.dev_start	= nbl_dev_snic_start,
+		.dev_stop	= nbl_dev_snic_stop,
 	},
 };
 
