@@ -10,6 +10,10 @@
 static_assert(NBL_MAX_QUEUE_DESC <= (1U << 15),
 	      "Queue size exceeds the doorbell tail field");
 
+static_assert(sizeof(struct nbl_tx_ehdr_leonis) + sizeof(struct rte_ether_hdr) +
+	      sizeof(struct rte_vlan_hdr) <= NBL_TX_HEADER_LEN,
+	      "VLAN fallback header exceeds Tx header slot size");
+
 static inline u32 nbl_res_txrx_notify_value(u16 qid, u16 next_to_use, u16 flags)
 {
 	return rte_cpu_to_le_32(qid | ((u32)next_to_use << 16) |
@@ -583,7 +587,8 @@ nbl_res_txrx_xmit_pkts(void *tx_queue, struct rte_mbuf **tx_pkts, u16 nb_pkts, u
 
 		tx_pkt = *tx_pkts++;
 
-		if (tx_pkt->ol_flags & RTE_MBUF_F_TX_VLAN) {
+		if (txq->product == NBL_LEONIS_TYPE &&
+		    (tx_pkt->ol_flags & RTE_MBUF_F_TX_VLAN)) {
 			required_headroom += sizeof(struct rte_vlan_hdr);
 			/* extend_hdr + ether_hdr + vlan_hdr */
 			tx_extend_len = required_headroom + sizeof(struct rte_ether_hdr);
@@ -601,7 +606,8 @@ nbl_res_txrx_xmit_pkts(void *tx_queue, struct rte_mbuf **tx_pkts, u16 nb_pkts, u
 			u = RTE_PTR_ADD(tx_region, hdr_offset);
 		}
 
-		if (tx_pkt->ol_flags & RTE_MBUF_F_TX_VLAN) {
+		if (txq->product == NBL_LEONIS_TYPE &&
+		    (tx_pkt->ol_flags & RTE_MBUF_F_TX_VLAN)) {
 			if (likely(can_push)) {
 				if (rte_vlan_insert(&tx_pkt)) {
 					can_push = 0;
@@ -771,7 +777,8 @@ nbl_res_txrx_recv_pkts(void *rx_queue, struct rte_mbuf **rx_pkts, u16 nb_pkts)
 		if (--num_sg)
 			continue;
 
-		if (rxq->eth_dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP)
+		if (rxq->product == NBL_LEONIS_TYPE &&
+		    (rxq->eth_dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP))
 			rte_vlan_strip(rx_mbuf);
 
 		if (drop) {
