@@ -448,14 +448,14 @@ int nbl_dev_infos_get(struct rte_eth_dev *eth_dev, struct rte_eth_dev_info *dev_
 	dev_info->flow_type_rss_offloads = NBL_RSS_OFFLOAD_TYPE;
 	dev_info->hash_key_size = NBL_EPRO_RSS_SK_SIZE;
 	dev_info->tx_desc_lim = (struct rte_eth_desc_lim) {
-		.nb_max = 32768,
+		.nb_max = NBL_MAX_QUEUE_DESC,
 		.nb_min = 128,
 		.nb_align = 1,
 		.nb_seg_max = 128,
 		.nb_mtu_seg_max = 128,
 	};
 	dev_info->rx_desc_lim = (struct rte_eth_desc_lim) {
-		.nb_max = 32768,
+		.nb_max = NBL_MAX_QUEUE_DESC,
 		.nb_min = 128,
 		.nb_align = 1,
 		.nb_seg_max = 128,

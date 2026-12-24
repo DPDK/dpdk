@@ -12,7 +12,6 @@
 
 struct nbl_hw_ops {
 	/* queue */
-	void (*update_tail_ptr)(void *priv, u16 notify_qid, u16 tail_ptr);
 	u8 *(*get_tail_ptr)(void *priv);
 
 	/* mailbox */

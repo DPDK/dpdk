@@ -7,7 +7,6 @@
 
 #include "nbl_ethdev.h"
 
-#define NBL_NOTIFY_ADDR			(0x00000000)
 #define NBL_BYTES_IN_REG		(4)
 #define NBL_TAIL_PTR_OFT		(16)
 #define NBL_LO_DWORD(x)			((u32)((x) & 0xFFFFFFFF))
