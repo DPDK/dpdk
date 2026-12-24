@@ -1121,7 +1121,7 @@ static int nbl_dev_setup_net_dev(struct nbl_dev_mgt *dev_mgt,
 	ring_mgt->rx_ring_num = register_result.rx_queue_num;
 	ring_mgt->queue_offset = register_result.queue_offset;
 
-	net_dev->vsi_id = disp_ops->get_vsi_id(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt));
+	net_dev->vsi_id = disp_ops->get_vsi_id(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt), NBL_VSI_DATA);
 	disp_ops->get_eth_id(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt), net_dev->vsi_id,
 			     &net_dev->eth_mode, &net_dev->eth_id);
 	net_dev->trust = register_result.trusted;
