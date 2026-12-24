@@ -91,6 +91,12 @@ New Features
   * Added Tx burst mode reporting.
   * Added Tx queue copied-mbuf statistics.
 
+* **Added Draco support to the Nebulamatrix NBL driver.**
+
+  Added support for Draco PFs in coexistence mode and for VFs in
+  non-coexistence mode. Added hardware Rx VLAN stripping and Tx VLAN
+  insertion for PFs.
+
 * **Added NXP DPAA offline (O/H) port support.**
 
   Added a DPAA offline (O/H) port type that loops Rx/Tx frame queues through
