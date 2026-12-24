@@ -1430,7 +1430,7 @@ static int nbl_disp_leonis_uninit(void *p)
 }
 
 static struct nbl_product_dispatch_ops nbl_product_dispatch_ops[NBL_PRODUCT_MAX] = {
-	{
+	[NBL_LEONIS_TYPE] = {
 		.dispatch_init		= nbl_disp_leonis_init,
 		.dispatch_uninit	= nbl_disp_leonis_uninit,
 	},

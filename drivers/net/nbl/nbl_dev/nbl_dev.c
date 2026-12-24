@@ -735,7 +735,7 @@ int nbl_xstats_reset(struct rte_eth_dev *eth_dev)
 	struct nbl_dispatch_ops *disp_ops = NBL_DEV_MGT_TO_DISP_OPS(dev_mgt);
 	struct nbl_dev_net_mgt *net_dev = dev_mgt->net_dev;
 
-	if (!common->is_vf) {
+	if (!common->is_vf && net_dev->hw_xstats_offset) {
 		disp_ops->get_private_stat_data(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
 						dev_mgt->common->eth_id,
 						net_dev->hw_xstats_offset, net_dev->hw_xstats_size);

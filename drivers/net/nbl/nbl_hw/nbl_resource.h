@@ -227,6 +227,8 @@ struct nbl_res_info {
 	u16 *pf_qid_to_lcore_id;
 };
 
+struct nbl_res_xstats_info;
+
 struct nbl_resource_mgt {
 	struct rte_eth_dev *eth_dev;
 	struct nbl_channel_ops_tbl *chan_ops_tbl;
@@ -234,10 +236,7 @@ struct nbl_resource_mgt {
 	struct nbl_txrx_mgt *txrx_mgt;
 	struct nbl_common_info *common;
 	struct nbl_res_info res_info;
-};
-
-struct nbl_resource_mgt_leonis {
-	struct nbl_resource_mgt res_mgt;
+	const struct nbl_res_xstats_info *xstats;
 };
 
 int nbl_txrx_mgt_start(struct nbl_resource_mgt *res_mgt);
