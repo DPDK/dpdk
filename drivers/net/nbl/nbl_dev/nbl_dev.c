@@ -257,11 +257,29 @@ int nbl_dev_port_start(struct rte_eth_dev *eth_dev)
 	if (ret)
 		return ret;
 
+	if (adapter->caps.product_type == NBL_DRACO_TYPE && !common->is_vf) {
+		struct nbl_dev_mgt *dev_mgt = NBL_ADAPTER_TO_DEV_MGT(adapter);
+		struct nbl_dispatch_ops *disp_ops = NBL_DEV_MGT_TO_DISP_OPS(dev_mgt);
+
+		/* Initialize UDF0 so the VLAN TCI is written to DW2. */
+		ret = disp_ops->cfg_rss_hash(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
+					     dev_mgt->net_dev->vsi_id, NBL_RX_RSS_HASH_OFF);
+		if (ret) {
+			NBL_LOG(ERR, "Rx extension header config failed %d", ret);
+			goto restore_kernel;
+		}
+
+		ret = nbl_vlan_offload_set(eth_dev, RTE_ETH_VLAN_STRIP_MASK);
+		if (ret) {
+			NBL_LOG(ERR, "vlan strip config failed %d", ret);
+			goto restore_kernel;
+		}
+	}
+
 	ret = nbl_dev_txrx_start(eth_dev);
 	if (ret) {
 		NBL_LOG(ERR, "dev_txrx_start failed %d", ret);
-		nbl_userdev_port_config(adapter, NBL_KERNEL_NETWORK);
-		return ret;
+		goto restore_kernel;
 	}
 
 	ret = nbl_dev_hw_stats_start(eth_dev);
@@ -270,6 +288,10 @@ int nbl_dev_port_start(struct rte_eth_dev *eth_dev)
 
 	common->pf_start = 1;
 	return 0;
+
+restore_kernel:
+	nbl_userdev_port_config(adapter, NBL_KERNEL_NETWORK);
+	return ret;
 }
 
 static void nbl_clear_queues(struct rte_eth_dev *eth_dev)
@@ -466,7 +488,7 @@ int nbl_dev_infos_get(struct rte_eth_dev *eth_dev, struct rte_eth_dev_info *dev_
 	dev_info->default_txportconf.nb_queues = ring_mgt->tx_ring_num;
 	dev_info->tx_offload_capa = RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
 	dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_SCATTER;
-	if (adapter->caps.product_type == NBL_LEONIS_TYPE && !common->is_vf) {
+	if (!common->is_vf) {
 		dev_info->tx_offload_capa |= RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
 		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
 	}
@@ -807,12 +829,26 @@ int nbl_promiscuous_disable(struct rte_eth_dev *eth_dev)
 	return 0;
 }
 
-int nbl_vlan_offload_set(__rte_unused struct rte_eth_dev *dev, __rte_unused int mask)
+int nbl_vlan_offload_set(struct rte_eth_dev *dev, int mask)
 {
-	/*
-	 * No hardware or state change needed since
-	 * receive does VLAN in software based on rxmode.offload
-	 */
+	struct rte_eth_conf *dev_conf = &dev->data->dev_conf;
+	struct nbl_adapter *adapter = ETH_DEV_TO_NBL_DEV_PF_PRIV(dev);
+	struct nbl_dev_mgt *dev_mgt = NBL_ADAPTER_TO_DEV_MGT(adapter);
+	struct nbl_dispatch_ops *disp_ops = NBL_DEV_MGT_TO_DISP_OPS(dev_mgt);
+	uint64_t offloads = dev_conf->rxmode.offloads;
+	void *disp_priv = NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt);
+	u16 vsi_id = dev_mgt->net_dev->vsi_id;
+
+	if (mask & RTE_ETH_VLAN_STRIP_MASK) {
+		if (adapter->caps.product_type == NBL_DRACO_TYPE) {
+			if (offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP)
+				return disp_ops->cfg_rx_vlan_parse(disp_priv, vsi_id,
+								   NBL_RX_VLAN_PARSE_CVLAN);
+			else
+				return disp_ops->cfg_rx_vlan_parse(disp_priv, vsi_id,
+								   NBL_RX_VLAN_PARSE_OFF);
+		}
+	}
 	return 0;
 }
 
