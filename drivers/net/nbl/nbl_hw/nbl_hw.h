@@ -13,15 +13,12 @@
 #define NBL_HI_DWORD(x)			((u32)(((x) >> 32) & 0xFFFFFFFF))
 
 struct nbl_hw_mgt {
+	struct nbl_hw_ops ops;
 	u8 *hw_addr;
 	u64 memory_bar_pa;
 	u8 *mailbox_bar_hw_addr;
 	u64 notify_addr;
 	u32 version;
-};
-
-struct nbl_hw_mgt_leonis_snic {
-	struct nbl_hw_mgt hw_mgt;
 };
 
 #endif

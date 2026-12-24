@@ -2,7 +2,7 @@
  * Copyright 2025 Nebulamatrix Technology Co., Ltd.
  */
 
-#include "nbl_hw_leonis_snic.h"
+#include "nbl_hw_snic.h"
 
 static inline u32 nbl_mbx_rd32(struct nbl_hw_mgt *hw_mgt, u64 reg)
 {
@@ -42,6 +42,17 @@ static void nbl_hw_write_mbx_regs(struct nbl_hw_mgt *hw_mgt, u64 reg,
 	/* Flush the table writes before waiting for the queue state change. */
 	nbl_mbx_rd32(hw_mgt, reg);
 	rte_delay_us(NBL_DELAY_MIN_TIME_FOR_REGS);
+}
+
+static int nbl_hw_capture_bdf(void *priv, u16 *mgt_pf)
+{
+	struct nbl_hw_mgt *hw_mgt = (struct nbl_hw_mgt *)priv;
+	u32 value;
+
+	value = rte_le_to_cpu_32(rte_read32(hw_mgt->hw_addr +
+					 NBL_PCOMPLETER_BDF_CAPTURE_OFFSET));
+	*mgt_pf = value >> NBL_PCOMPLETER_PF_SHIFT;
+	return 0;
 }
 
 static u8 *nbl_hw_get_tail_ptr(void *priv)
@@ -130,7 +141,7 @@ static void nbl_hw_update_mailbox_queue_tail_ptr(void *priv, u16 tail_ptr, u8 tx
 	rte_delay_us(NBL_NOTIFY_DELAY_MIN_TIME_FOR_REGS);
 }
 
-const struct nbl_hw_ops nbl_hw_ops = {
+static const struct nbl_hw_ops nbl_snic_hw_ops = {
 	.get_tail_ptr			= nbl_hw_get_tail_ptr,
 
 	/* mailbox */
@@ -142,78 +153,58 @@ const struct nbl_hw_ops nbl_hw_ops = {
 	.update_mailbox_queue_tail_ptr	= nbl_hw_update_mailbox_queue_tail_ptr,
 };
 
-static int nbl_hw_setup_ops(struct nbl_hw_ops_tbl **hw_ops_tbl,
-			    struct nbl_hw_mgt_leonis_snic *hw_mgt_leonis_snic)
+int nbl_hw_init_snic(void *p)
 {
-	*hw_ops_tbl = calloc(1, sizeof(**hw_ops_tbl));
-	if (!*hw_ops_tbl)
-		return -ENOMEM;
-
-	NBL_HW_OPS_TBL_TO_OPS(*hw_ops_tbl) = &nbl_hw_ops;
-	NBL_HW_OPS_TBL_TO_PRIV(*hw_ops_tbl) = hw_mgt_leonis_snic;
-
-	return 0;
-}
-
-static void nbl_hw_remove_ops(struct nbl_hw_ops_tbl **hw_ops_tbl)
-{
-	free(*hw_ops_tbl);
-	*hw_ops_tbl = NULL;
-}
-
-int nbl_hw_init_leonis_snic(void *p)
-{
-	struct nbl_hw_mgt_leonis_snic **hw_mgt_leonis_snic;
-	struct nbl_hw_mgt *hw_mgt;
-	struct nbl_hw_ops_tbl **hw_ops_tbl;
-	struct nbl_adapter *adapter = (struct nbl_adapter *)p;
+	struct nbl_adapter *adapter = p;
 	struct rte_pci_device *pci_dev = adapter->pci_dev;
-	int ret = 0;
+	struct nbl_hw_mgt *hw_mgt;
+	struct nbl_hw_ops_tbl *hw_ops_tbl;
+	int ret;
 
-	hw_mgt_leonis_snic = (struct nbl_hw_mgt_leonis_snic **)&NBL_ADAPTER_TO_HW_MGT(adapter);
-	hw_ops_tbl = &NBL_ADAPTER_TO_HW_OPS_TBL(adapter);
-
-	/* map device */
 	ret = nbl_pci_map_device(adapter);
 	if (ret)
 		return ret;
 
-	*hw_mgt_leonis_snic = rte_zmalloc("nbl_hw_mgt", sizeof(**hw_mgt_leonis_snic), 0);
-	if (!*hw_mgt_leonis_snic) {
+	hw_mgt = rte_zmalloc("nbl_hw_mgt", sizeof(*hw_mgt), 0);
+	if (!hw_mgt) {
 		ret = -ENOMEM;
 		goto alloc_hw_mgt_failed;
 	}
-
-	hw_mgt = &(*hw_mgt_leonis_snic)->hw_mgt;
 
 	hw_mgt->hw_addr = (u8 *)pci_dev->mem_resource[0].addr;
 	hw_mgt->memory_bar_pa = pci_dev->mem_resource[0].phys_addr;
 	hw_mgt->mailbox_bar_hw_addr = (u8 *)pci_dev->mem_resource[2].addr;
 
-	ret = nbl_hw_setup_ops(hw_ops_tbl, *hw_mgt_leonis_snic);
-	if (ret)
-		goto setup_ops_failed;
+	hw_ops_tbl = calloc(1, sizeof(*hw_ops_tbl));
+	if (!hw_ops_tbl) {
+		ret = -ENOMEM;
+		goto alloc_hw_ops_failed;
+	}
 
-	return ret;
+	hw_mgt->ops = nbl_snic_hw_ops;
+	if (adapter->caps.product_type == NBL_DRACO_TYPE)
+		hw_mgt->ops.capture_bdf = nbl_hw_capture_bdf;
+	NBL_HW_OPS_TBL_TO_OPS(hw_ops_tbl) = &hw_mgt->ops;
+	NBL_HW_OPS_TBL_TO_PRIV(hw_ops_tbl) = hw_mgt;
+	NBL_ADAPTER_TO_HW_MGT(adapter) = hw_mgt;
+	NBL_ADAPTER_TO_HW_OPS_TBL(adapter) = hw_ops_tbl;
 
-setup_ops_failed:
-	rte_free(*hw_mgt_leonis_snic);
+	return 0;
+
+alloc_hw_ops_failed:
+	rte_free(hw_mgt);
 alloc_hw_mgt_failed:
 	nbl_pci_unmap_device(adapter);
 	return ret;
 }
 
-void nbl_hw_remove_leonis_snic(void *p)
+void nbl_hw_remove_snic(void *p)
 {
-	struct nbl_hw_mgt_leonis_snic **hw_mgt_leonis_snic;
-	struct nbl_hw_ops_tbl **hw_ops_tbl;
-	struct nbl_adapter *adapter = (struct nbl_adapter *)p;
+	struct nbl_adapter *adapter = p;
 
-	hw_mgt_leonis_snic = (struct nbl_hw_mgt_leonis_snic **)&adapter->core.hw_mgt;
-	hw_ops_tbl = &NBL_ADAPTER_TO_HW_OPS_TBL(adapter);
-
-	rte_free(*hw_mgt_leonis_snic);
-
-	nbl_hw_remove_ops(hw_ops_tbl);
+	rte_free(NBL_ADAPTER_TO_HW_MGT(adapter));
+	NBL_ADAPTER_TO_HW_MGT(adapter) = NULL;
+	free(NBL_ADAPTER_TO_HW_OPS_TBL(adapter));
+	NBL_ADAPTER_TO_HW_OPS_TBL(adapter) = NULL;
 	nbl_pci_unmap_device(adapter);
 }

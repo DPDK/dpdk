@@ -11,6 +11,8 @@
 #define NBL_HW_OPS_TBL_TO_PRIV(hw_ops_tbl)	((hw_ops_tbl)->priv)
 
 struct nbl_hw_ops {
+	int (*capture_bdf)(void *priv, u16 *mgt_pf);
+
 	/* queue */
 	u8 *(*get_tail_ptr)(void *priv);
 
@@ -28,7 +30,7 @@ struct nbl_hw_ops_tbl {
 	void *priv;
 };
 
-int nbl_hw_init_leonis_snic(void *adapter);
-void nbl_hw_remove_leonis_snic(void *adapter);
+int nbl_hw_init_snic(void *adapter);
+void nbl_hw_remove_snic(void *adapter);
 
 #endif
