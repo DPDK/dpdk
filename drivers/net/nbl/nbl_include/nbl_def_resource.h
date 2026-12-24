@@ -8,7 +8,7 @@
 #include "nbl_include.h"
 #include "rte_ethdev_core.h"
 
-#define NBL_RES_OPS_TBL_TO_OPS(res_ops_tbl)		((res_ops_tbl)->ops)
+#define NBL_RES_OPS_TBL_TO_OPS(res_ops_tbl)		(&(res_ops_tbl)->ops)
 #define NBL_RES_OPS_TBL_TO_PRIV(res_ops_tbl)		((res_ops_tbl)->priv)
 
 struct nbl_resource_pt_ops {
@@ -89,11 +89,11 @@ struct nbl_resource_ops {
 };
 
 struct nbl_resource_ops_tbl {
-	struct nbl_resource_ops *ops;
+	struct nbl_resource_ops ops;
 	void *priv;
 };
 
-int nbl_res_init_leonis(void *p, struct rte_eth_dev *eth_dev);
-void nbl_res_remove_leonis(void *p);
+int nbl_res_init(void *p, struct rte_eth_dev *eth_dev);
+void nbl_res_remove(void *p);
 
 #endif
