@@ -60,6 +60,7 @@ typedef int8_t s8;
 #define NBL_NAME(x)				x
 #define BIT(a)					(1 << (a))
 #define NBL_SAFE_THREADS_WAIT_TIME		(20)
+#define NBL_MAX_QUEUE_DESC			32768
 
 enum {
 	NBL_VSI_DATA = 0,	/* default vsi in kernel or independent dpdk */

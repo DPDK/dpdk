@@ -4,13 +4,6 @@
 
 #include "nbl_hw_leonis_snic.h"
 
-static inline void nbl_wr32(void *priv, u64 reg, u32 value)
-{
-	struct nbl_hw_mgt *hw_mgt = (struct nbl_hw_mgt *)priv;
-
-	rte_write32(rte_cpu_to_le_32(value), ((hw_mgt)->hw_addr + (reg)));
-}
-
 static inline u32 nbl_mbx_rd32(struct nbl_hw_mgt *hw_mgt, u64 reg)
 {
 	return rte_le_to_cpu_32(rte_read32(hw_mgt->mailbox_bar_hw_addr + reg));
@@ -49,11 +42,6 @@ static void nbl_hw_write_mbx_regs(struct nbl_hw_mgt *hw_mgt, u64 reg,
 	/* Flush the table writes before waiting for the queue state change. */
 	nbl_mbx_rd32(hw_mgt, reg);
 	rte_delay_us(NBL_DELAY_MIN_TIME_FOR_REGS);
-}
-
-static void nbl_hw_update_tail_ptr(void *priv, u16 notify_qid, u16 tail_ptr)
-{
-	nbl_wr32(priv, NBL_NOTIFY_ADDR, ((u32)tail_ptr << NBL_TAIL_PTR_OFT | (u32)notify_qid));
 }
 
 static u8 *nbl_hw_get_tail_ptr(void *priv)
@@ -143,7 +131,6 @@ static void nbl_hw_update_mailbox_queue_tail_ptr(void *priv, u16 tail_ptr, u8 tx
 }
 
 const struct nbl_hw_ops nbl_hw_ops = {
-	.update_tail_ptr		= nbl_hw_update_tail_ptr,
 	.get_tail_ptr			= nbl_hw_get_tail_ptr,
 
 	/* mailbox */

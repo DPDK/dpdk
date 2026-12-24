@@ -6,6 +6,16 @@
 #include "nbl_include.h"
 #include "nbl_txrx_ops.h"
 
+/* Doorbell bit 31 holds the wrap flag, leaving 15 bits for the tail index. */
+static_assert(NBL_MAX_QUEUE_DESC <= (1U << 15),
+	      "Queue size exceeds the doorbell tail field");
+
+static inline u32 nbl_res_txrx_notify_value(u16 qid, u16 next_to_use, u16 flags)
+{
+	return rte_cpu_to_le_32(qid | ((u32)next_to_use << 16) |
+				((u32)!!(flags & NBL_PACKED_DESC_F_AVAIL_BIT) << 31));
+}
+
 static int nbl_res_txrx_alloc_rings(void *priv, u16 tx_num, u16 rx_num, u16 queue_offset)
 {
 	struct nbl_resource_mgt *res_mgt = (struct nbl_resource_mgt *)priv;
@@ -443,15 +453,12 @@ static int nbl_res_alloc_rx_bufs(void *priv, u16 queue_idx)
 static void nbl_res_txrx_update_rx_ring(void *priv, u16 index)
 {
 	struct nbl_resource_mgt *res_mgt = (struct nbl_resource_mgt *)priv;
-	const struct nbl_hw_ops *hw_ops = NBL_RES_MGT_TO_HW_OPS(res_mgt);
 	struct nbl_res_rx_ring *rx_ring = NBL_RES_MGT_TO_RX_RING(res_mgt, index);
-	u16 tail_ptr;
+	u32 notify_val;
 
-	tail_ptr = rx_ring->next_to_use |
-		   ((u16)!!(rx_ring->avail_used_flags & NBL_PACKED_DESC_F_AVAIL_BIT) << 15);
-
-	hw_ops->update_tail_ptr(NBL_RES_MGT_TO_HW_PRIV(res_mgt),
-				 rx_ring->notify_qid, tail_ptr);
+	notify_val = nbl_res_txrx_notify_value(rx_ring->notify_qid, rx_ring->next_to_use,
+					       rx_ring->avail_used_flags);
+	rte_write32(notify_val, rx_ring->notify);
 }
 
 static inline void nbl_fill_rx_ring(struct nbl_res_rx_ring *rxq,
@@ -488,6 +495,9 @@ static inline void nbl_fill_rx_ring(struct nbl_res_rx_ring *rxq,
 		rte_io_wmb();
 		rx_desc->flags = flags;
 	}
+
+	rte_write32(nbl_res_txrx_notify_value(rxq->notify_qid, desc_index,
+					    rxq->avail_used_flags), rxq->notify);
 
 	rxq->vq_free_cnt -= fill_num;
 	rxq->next_to_use = desc_index;
@@ -531,6 +541,7 @@ nbl_res_txrx_xmit_pkts(void *tx_queue, struct rte_mbuf **tx_pkts, u16 nb_pkts, u
 	u16 required_headroom;
 	u16 tx_extend_len;
 	u16 addr_offset;
+	u32 notify_val;
 
 	txq = tx_queue;
 	tx_ring = txq->desc;
@@ -659,8 +670,11 @@ nbl_res_txrx_xmit_pkts(void *tx_queue, struct rte_mbuf **tx_pkts, u16 nb_pkts, u
 	}
 
 exit:
-	/* kick hw_notify_addr */
-	rte_write32(txq->notify_qid, txq->notify);
+	if (likely(nb_xmit_pkts)) {
+		notify_val = nbl_res_txrx_notify_value(txq->notify_qid, txq->next_to_use,
+						      txq->avail_used_flags);
+		rte_write32(notify_val, txq->notify);
+	}
 	txq->txq_stats.tx_packets += nb_xmit_pkts;
 	return nb_xmit_pkts;
 }
