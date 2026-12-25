@@ -2590,6 +2590,14 @@ start_packet_forwarding(int with_tx_first)
 	if (!pkt_fwd_shared_rxq_check())
 		return;
 
+	/* The default MAC address may have changed since the port started. */
+	for (i = 0; i < cur_fwd_config.nb_fwd_ports; i++) {
+		portid_t pid = fwd_ports_ids[i];
+
+		if (eth_macaddr_get_print_err(pid, &ports[pid].eth_addr) != 0)
+			return;
+	}
+
 	if (stream_init != NULL) {
 		update_queue_state(RTE_PORT_ALL);
 		for (i = 0; i < cur_fwd_config.nb_fwd_streams; i++)
