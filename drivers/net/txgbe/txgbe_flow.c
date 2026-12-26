@@ -1192,9 +1192,10 @@ cons_parse_l2_tn_filter(struct rte_eth_dev *dev,
 	filter->l2_tunnel_type = RTE_ETH_L2_TUNNEL_TYPE_E_TAG;
 	/**
 	 * grp and e_cid_base are bit fields and only use 14 bits.
+	 * The mask is 0x3FFF, so the reserved 2 bits are ignored.
 	 * e-tag id is taken as little endian by HW.
 	 */
-	filter->tunnel_id = rte_be_to_cpu_16(e_tag_spec->rsvd_grp_ecid_b);
+	filter->tunnel_id = TXGBE_ETHADDRL_ETAG(rte_be_to_cpu_16(e_tag_spec->rsvd_grp_ecid_b));
 
 	/* check if the next not void item is END */
 	item = next_no_void_pattern(pattern, item);
