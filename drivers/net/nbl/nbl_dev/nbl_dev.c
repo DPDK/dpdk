@@ -661,11 +661,8 @@ int nbl_xstats_get(struct rte_eth_dev *eth_dev, struct rte_eth_xstat *xstats, un
 	struct nbl_dev_mgt *dev_mgt = NBL_ADAPTER_TO_DEV_MGT(adapter);
 	struct nbl_common_info *common = NBL_DEV_MGT_TO_COMMON(dev_mgt);
 	struct nbl_dispatch_ops *disp_ops = NBL_DEV_MGT_TO_DISP_OPS(dev_mgt);
-	int ret = 0;
-	u16 txrx_xstats_cnt = 0, hw_xstats_cnt = 0, xstats_cnt = 0, need_xstats_cnt = 0;
-
-	if (!xstats)
-		return 0;
+	int ret;
+	u16 txrx_xstats_cnt = 0, hw_xstats_cnt = 0, xstats_cnt = 0;
 
 	ret = disp_ops->get_txrx_xstats_cnt(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt), &txrx_xstats_cnt);
 	if (!common->is_vf)
@@ -674,29 +671,21 @@ int nbl_xstats_get(struct rte_eth_dev *eth_dev, struct rte_eth_xstat *xstats, un
 	if (ret)
 		return -EIO;
 
-	if (txrx_xstats_cnt) {
-		if (limit <= txrx_xstats_cnt) {
-			need_xstats_cnt = limit;
-			ret = disp_ops->get_txrx_xstats(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
-							xstats, need_xstats_cnt, &xstats_cnt);
-			need_xstats_cnt = 0;
-		} else {
-			need_xstats_cnt = txrx_xstats_cnt;
-			ret = disp_ops->get_txrx_xstats(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
-							xstats, need_xstats_cnt, &xstats_cnt);
-			need_xstats_cnt = limit - txrx_xstats_cnt;
-		}
-	}
-	if (ret)
-		return -EIO;
+	if (!xstats || limit < txrx_xstats_cnt + hw_xstats_cnt)
+		return txrx_xstats_cnt + hw_xstats_cnt;
 
-	if (hw_xstats_cnt && need_xstats_cnt) {
-		if (need_xstats_cnt > hw_xstats_cnt)
-			return -EINVAL;
-		ret |= nbl_dev_update_hw_xstats(dev_mgt, xstats, need_xstats_cnt, &xstats_cnt);
+	if (txrx_xstats_cnt) {
+		ret = disp_ops->get_txrx_xstats(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
+						xstats, txrx_xstats_cnt, &xstats_cnt);
+		if (ret)
+			return -EIO;
 	}
-	if (ret)
-		return -EIO;
+
+	if (hw_xstats_cnt) {
+		ret = nbl_dev_update_hw_xstats(dev_mgt, xstats, hw_xstats_cnt, &xstats_cnt);
+		if (ret)
+			return -EIO;
+	}
 
 	return xstats_cnt;
 }
@@ -709,8 +698,8 @@ int nbl_xstats_get_names(struct rte_eth_dev *eth_dev,
 	struct nbl_dev_mgt *dev_mgt = NBL_ADAPTER_TO_DEV_MGT(adapter);
 	struct nbl_common_info *common = NBL_DEV_MGT_TO_COMMON(dev_mgt);
 	struct nbl_dispatch_ops *disp_ops = NBL_DEV_MGT_TO_DISP_OPS(dev_mgt);
-	u16 txrx_xstats_cnt = 0, hw_xstats_cnt = 0, xstats_cnt = 0, need_xstats_cnt = 0;
-	int ret = 0;
+	u16 txrx_xstats_cnt = 0, hw_xstats_cnt = 0, xstats_cnt = 0;
+	int ret;
 
 	ret = disp_ops->get_txrx_xstats_cnt(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt), &txrx_xstats_cnt);
 	if (!common->is_vf)
@@ -719,33 +708,22 @@ int nbl_xstats_get_names(struct rte_eth_dev *eth_dev,
 	if (ret)
 		return -EIO;
 
-	if (!xstats_names)
+	if (!xstats_names || limit < txrx_xstats_cnt + hw_xstats_cnt)
 		return txrx_xstats_cnt + hw_xstats_cnt;
 
 	if (txrx_xstats_cnt) {
-		if (limit <= txrx_xstats_cnt) {
-			need_xstats_cnt = limit;
-			ret = disp_ops->get_txrx_xstats_names(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
-					xstats_names, need_xstats_cnt, &xstats_cnt);
-			need_xstats_cnt = 0;
-		} else {
-			need_xstats_cnt = txrx_xstats_cnt;
-			ret = disp_ops->get_txrx_xstats_names(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
-					xstats_names, need_xstats_cnt, &xstats_cnt);
-			need_xstats_cnt = limit - txrx_xstats_cnt;
-		}
+		ret = disp_ops->get_txrx_xstats_names(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
+						      xstats_names, txrx_xstats_cnt, &xstats_cnt);
+		if (ret)
+			return -EIO;
 	}
-	if (ret)
-		return -EIO;
 
-	if (hw_xstats_cnt && need_xstats_cnt) {
-		if (need_xstats_cnt > hw_xstats_cnt)
-			return -EINVAL;
-		ret |= disp_ops->get_hw_xstats_names(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
-						     xstats_names, need_xstats_cnt, &xstats_cnt);
+	if (hw_xstats_cnt) {
+		ret = disp_ops->get_hw_xstats_names(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
+						    xstats_names, hw_xstats_cnt, &xstats_cnt);
+		if (ret)
+			return -EIO;
 	}
-	if (ret)
-		return -EIO;
 
 	return xstats_cnt;
 }
