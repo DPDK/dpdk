@@ -97,10 +97,56 @@ static const struct nbl_xstats_name nbl_leonis_xstats[] = {
 	{ .name = "eth_octets_rx_dropped" },
 };
 
+static const struct nbl_xstats_name nbl_draco_xstats[] = {
+	{ .name = "eth_frames_tx" },
+	{ .name = "eth_frames_tx_ok" },
+	{ .name = "eth_unicast_frames_tx" },
+	{ .name = "eth_multicast_frames_tx" },
+	{ .name = "eth_multicast_frames_tx_ok" },
+	{ .name = "eth_broadcast_frames_tx" },
+	{ .name = "eth_broadcast_frames_tx_ok" },
+	{ .name = "eth_underflow_error_frames_tx" },
+	{ .name = "eth_pause_frames_tx" },
+	{ .name = "eth_vlan_frames_tx" },
+	{ .name = "eth_frames_tx_64B" },
+	{ .name = "eth_frames_tx_65_to_127B" },
+	{ .name = "eth_frames_tx_128_to_255B" },
+	{ .name = "eth_frames_tx_256_to_511B" },
+	{ .name = "eth_frames_tx_512_to_1023B" },
+	{ .name = "eth_frames_tx_1024_to_MAXB" },
+	{ .name = "eth_octets_tx" },
+	{ .name = "eth_frames_rx" },
+	{ .name = "eth_undersize_frames_rx_good" },
+	{ .name = "eth_oversize_frames_rx_good" },
+	{ .name = "eth_unicast_frames_rx_ok" },
+	{ .name = "eth_multicast_frames_rx_ok" },
+	{ .name = "eth_broadcast_frames_rx_ok" },
+	{ .name = "eth_crc_error_frames_rx" },
+	{ .name = "eth_runt_error_frames_rx" },
+	{ .name = "eth_jabber_error_frames_rx" },
+	{ .name = "eth_length_error_frames_rx" },
+	{ .name = "eth_out_of_range_type_frames_rx" },
+	{ .name = "eth_pause_frames_rx" },
+	{ .name = "eth_vlan_frames_rx" },
+	{ .name = "eth_watchdog_error_frames_rx" },
+	{ .name = "eth_frames_rx_64B" },
+	{ .name = "eth_frames_rx_65_to_127B" },
+	{ .name = "eth_frames_rx_128_to_255B" },
+	{ .name = "eth_frames_rx_256_to_511B" },
+	{ .name = "eth_frames_rx_512_to_1023B" },
+	{ .name = "eth_frames_rx_1024_to_MAXB" },
+	{ .name = "eth_octets_rx" },
+	{ .name = "eth_octets_rx_ok" },
+};
+
 static const struct nbl_res_xstats_info nbl_res_xstats[NBL_PRODUCT_MAX] = {
 	[NBL_LEONIS_TYPE] = {
 		.table = nbl_leonis_xstats,
 		.count = ARRAY_SIZE(nbl_leonis_xstats),
+	},
+	[NBL_DRACO_TYPE] = {
+		.table = nbl_draco_xstats,
+		.count = ARRAY_SIZE(nbl_draco_xstats),
 	},
 };
 

@@ -4,6 +4,13 @@
 
 #include "nbl_dev.h"
 
+/*
+ * Draco GET_ETH_STATS replies start with 48 per-priority Rx/Tx counters.
+ * Their 32-bit packet and 48-bit byte values are not extended to 64-bit
+ * totals, so only the 64-bit Ethernet counters that follow are reported.
+ */
+#define NBL_DRACO_PRIO_XSTATS_CNT 48
+
 static int nbl_dev_port_configure(struct nbl_adapter *adapter)
 {
 	adapter->state = NBL_ETHDEV_CONFIGURED;
@@ -641,12 +648,14 @@ static int nbl_dev_update_hw_xstats(struct nbl_dev_mgt *dev_mgt, struct rte_eth_
 	struct nbl_dispatch_ops *disp_ops = NBL_DEV_MGT_TO_DISP_OPS(dev_mgt);
 	int i;
 	u16 count = *xstats_cnt;
+	u16 offset = net_dev->hw_xstats_data_offset;
 
 	disp_ops->get_private_stat_data(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt),
 					common->eth_id, net_dev->hw_xstats,
 					net_dev->hw_xstats_size);
 	for (i = 0; i < need_xstats_cnt; i++) {
-		xstats[count].value = net_dev->hw_xstats[i] - dev_mgt->net_dev->hw_xstats_offset[i];
+		xstats[count].value = net_dev->hw_xstats[i + offset] -
+				      net_dev->hw_xstats_offset[i + offset];
 		xstats[count].id = count;
 		count++;
 	}
@@ -937,6 +946,7 @@ static int nbl_dev_common_start(struct nbl_dev_mgt *dev_mgt)
 	if (!dev_mgt->common->is_vf)
 		disp_ops->get_hw_xstats_cnt(NBL_DEV_MGT_TO_DISP_PRIV(dev_mgt), &priv_cnt);
 	if (priv_cnt) {
+		priv_cnt += net_dev->hw_xstats_data_offset;
 		net_dev->hw_xstats_offset = rte_zmalloc("nbl_xstats_cnt",
 							priv_cnt * sizeof(u64), 0);
 		net_dev->hw_xstats_size = priv_cnt * sizeof(u64);
@@ -991,6 +1001,8 @@ static int nbl_dev_snic_start(void *p)
 	int ret = 0;
 
 	dev_mgt->common = NBL_ADAPTER_TO_COMMON(adapter);
+	dev_mgt->net_dev->hw_xstats_data_offset = adapter->caps.product_type == NBL_DRACO_TYPE ?
+			NBL_DRACO_PRIO_XSTATS_CNT : 0;
 	ret = nbl_dev_common_start(dev_mgt);
 	if (ret)
 		return ret;

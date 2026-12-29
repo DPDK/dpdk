@@ -95,7 +95,8 @@ New Features
 
   Added support for Draco PFs in coexistence mode and for VFs in
   non-coexistence mode. Added hardware Rx VLAN stripping and Tx VLAN
-  insertion for PFs.
+  insertion for PFs. Added Draco hardware xstats for 64-bit Ethernet
+  counters.
 
 * **Added NXP DPAA offline (O/H) port support.**
 

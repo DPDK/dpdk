@@ -51,6 +51,7 @@ struct nbl_dev_net_mgt {
 	u64 *hw_xstats;
 	u64 *hw_xstats_offset;
 	u32 hw_xstats_size;
+	u16 hw_xstats_data_offset;
 	u16 vsi_id;
 	u8 eth_mode;
 	u8 eth_id;
