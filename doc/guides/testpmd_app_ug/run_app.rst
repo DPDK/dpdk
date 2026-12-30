@@ -150,6 +150,9 @@ The command line options are:
        XX:XX:XX:XX:XX:02
        ...
 
+    Blank lines are ignored, and ``#`` starts a comment that extends to the end of the line.
+
+
 *   ``--eth-peer=N,XX:XX:XX:XX:XX:XX``
 
     Set the MAC address ``XX:XX:XX:XX:XX:XX`` of the peer port N,

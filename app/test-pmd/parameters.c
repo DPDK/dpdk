@@ -566,9 +566,9 @@ usage(char* progname)
 static int
 init_peer_eth_addrs(const char *config_filename)
 {
+	unsigned int line = 0;
 	FILE *config_file;
-	portid_t i;
-	char buf[50];
+	portid_t i = 0;
 
 	config_file = fopen(config_filename, "r");
 	if (config_file == NULL) {
@@ -576,17 +576,29 @@ init_peer_eth_addrs(const char *config_filename)
 		return -1;
 	}
 
-	for (i = 0; i < RTE_MAX_ETHPORTS; i++) {
+	while (i < RTE_MAX_ETHPORTS) {
+		char buf[1024];
 
 		if (fgets(buf, sizeof(buf), config_file) == NULL)
 			break;
+		line++;
 
-		if (rte_ether_unformat_addr(buf, &peer_eth_addrs[i]) < 0) {
-			fprintf(stderr, "Bad MAC address format on line %d\n",
-				i + 1);
+		/* skip leading white space */
+		char *addr = buf + strspn(buf, " \t");
+
+		/* The address ends at whitespace or a comment. */
+		addr[strcspn(addr, "# \t\r\n")] = '\0';
+
+		/* skip blank and comment only lines */
+		if (*addr == '\0')
+			continue;
+
+		if (rte_ether_unformat_addr(addr, &peer_eth_addrs[i]) < 0) {
+			fprintf(stderr, "Bad MAC address format on line %u\n", line);
 			fclose(config_file);
 			return -1;
 		}
+		i++;
 	}
 	fclose(config_file);
 	nb_peer_eth_addrs = (portid_t) i;
